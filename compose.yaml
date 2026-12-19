@@ -1,0 +1,112 @@
+name: evshary-monitor
+services:
+  loki:
+    image: grafana/loki:3.7.0
+    command: -config.file=/etc/loki/config.yaml
+    volumes:
+      - ./config/loki.yaml:/etc/loki/config.yaml:ro
+      - loki:/loki
+    restart: unless-stopped
+  docker-reader:
+    image: nginx:1.30.9-alpine
+    volumes:
+      - ./config/docker-reader.conf:/etc/nginx/nginx.conf:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-read]
+    restart: unless-stopped
+  vector:
+    image: timberio/vector:0.53.0-debian
+    user: "0:0"
+    command: ["--config", "/etc/vector/vector.yaml"]
+    volumes:
+      - ./config/vector.yaml:/etc/vector/vector.yaml:ro
+      - /var/log/journal:/var/log/journal:ro
+      - /run/log/journal:/run/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - /var/log:/host-logs:ro
+      - vector:/var/lib/vector
+    networks: [default, docker-read]
+    depends_on: [loki, docker-reader]
+    restart: unless-stopped
+  node-exporter:
+    image: prom/node-exporter:v1.11.1
+    user: "0:0"
+    command:
+      - --path.rootfs=/host
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --collector.rapl
+      - --collector.hwmon
+      - --collector.textfile.directory=/inventory
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($|/)
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+      - ./runtime/inventory:/inventory:ro
+    restart: unless-stopped
+  prometheus:
+    image: prom/prometheus:v3.10.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=5GB
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus:/prometheus
+    restart: unless-stopped
+  grafana:
+    image: grafana/grafana:12.4.0
+    ports:
+      - "${GRAFANA_PORT:-127.0.0.1:3010}:3000"
+    environment:
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}"
+    volumes:
+      - grafana:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    restart: unless-stopped
+  crowdsec:
+    image: crowdsecurity/crowdsec:v1.7.6
+    environment:
+      COLLECTIONS: crowdsecurity/linux crowdsecurity/sshd crowdsecurity/caddy crowdsecurity/nginx
+      DISABLE_ONLINE_API: "true"
+    volumes:
+      - ./config/crowdsec-acquis.yaml:/etc/crowdsec/acquis.yaml:ro
+      - ./config/crowdsec/tutoring-nginx-privacy.yaml:/etc/crowdsec/parsers/s01-parse/tutoring-nginx-privacy.yaml:ro
+      - /var/log:/host-logs:ro
+      - crowdsec-config:/etc/crowdsec
+      - crowdsec-data:/var/lib/crowdsec/data
+    networks: [default, docker-read]
+    restart: unless-stopped
+  reporter:
+    image: python:3.13-alpine
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    command: ["python", "-u", "reporter.py"]
+    environment:
+      PYTHONUNBUFFERED: "1"
+      TZ: "${TZ:-Asia/Taipei}"
+      REPORT_HOUR: "${REPORT_HOUR:-9}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      TRUSTED_SSH_IPS: "${TRUSTED_SSH_IPS:-}"
+      TRUSTED_SSH_USERS: "${TRUSTED_SSH_USERS:-}"
+      POWER_ALERT_WATTS: "${POWER_ALERT_WATTS:-}"
+    volumes:
+      - ./scripts/reporter.py:/app/reporter.py:ro
+      - ./runtime/inventory:/inventory:ro
+      - ./runtime/reports:/reports
+    depends_on: [prometheus, loki]
+    restart: unless-stopped
+networks:
+  docker-read:
+    internal: true
+volumes:
+  loki:
+  vector:
+  prometheus:
+  grafana:
+  crowdsec-config:
+  crowdsec-data:

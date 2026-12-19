@@ -1,0 +1,68 @@
+data_dir: /var/lib/vector
+sources:
+  metrics:
+    type: internal_metrics
+  journal:
+    type: journald
+    current_boot_only: true
+    since_now: true
+  docker:
+    type: docker_logs
+    docker_host: http://docker-reader:2375
+    exclude_containers:
+      - evshary-monitor-vector
+      - evshary-monitor-loki
+      - evshary-monitor-docker-reader
+      - evshary-monitor-prometheus
+      - evshary-monitor-cadvisor
+      - evshary-monitor-node-exporter
+      - evshary-monitor-grafana
+  audit:
+    type: file
+    include: ["/host-logs/audit/audit.log"]
+    read_from: end
+transforms:
+  journal_labels:
+    type: remap
+    inputs: [journal]
+    source: |
+      .source = "journal"
+      .service = to_string(._SYSTEMD_UNIT) ?? to_string(.SYSLOG_IDENTIFIER) ?? "unknown"
+  docker_labels:
+    type: remap
+    inputs: [docker]
+    source: |
+      .source = "docker"
+      .service = to_string(.container_name) ?? "unknown"
+      parsed, err = parse_json(to_string(.message) ?? "")
+      if err == null && is_object(parsed) {
+        .http_status = to_int(parsed.status) ?? null
+      } else {
+        nginx, err = parse_regex(to_string(.message) ?? "", r'" (?:HTTP/[^ ]+ )?(?P<status>[1-5][0-9]{2}) ')
+        if err == null {
+          .http_status = to_int(nginx.status) ?? null
+        }
+      }
+  audit_labels:
+    type: remap
+    inputs: [audit]
+    source: |
+      .source = "audit"
+      .service = "auditd"
+sinks:
+  metrics_exporter:
+    type: prometheus_exporter
+    inputs: [metrics]
+    address: 0.0.0.0:9598
+  loki:
+    type: loki
+    inputs: [journal_labels, docker_labels, audit_labels]
+    endpoint: http://loki:3100
+    labels:
+      source: "{{ source }}"
+      service: "{{ service }}"
+    encoding:
+      codec: json
+    buffer:
+      type: disk
+      max_size: 268435488

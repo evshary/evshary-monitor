@@ -1,0 +1,22 @@
+name: evshary/tutoring-nginx-privacy
+description: Parse tutoring nginx access logs with sensitive referrers and query strings omitted
+filter: "evt.Parsed.program startsWith 'nginx'"
+onsuccess: next_stage
+grok:
+  pattern: '^%{IP:remote_addr} \[%{HTTPDATE:time_local}\] "%{WORD:verb} %{DATA:request} HTTP/%{NUMBER:http_version}" %{NUMBER:status} %{NUMBER:body_bytes_sent}$'
+  apply_on: message
+statics:
+  - target: evt.StrTime
+    expression: evt.Parsed.time_local
+  - meta: log_type
+    value: http_access-log
+  - meta: service
+    value: http
+  - meta: source_ip
+    expression: evt.Parsed.remote_addr
+  - meta: http_status
+    expression: evt.Parsed.status
+  - meta: http_path
+    expression: evt.Parsed.request
+  - meta: http_verb
+    expression: evt.Parsed.verb

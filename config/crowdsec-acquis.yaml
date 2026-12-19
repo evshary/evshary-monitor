@@ -1,0 +1,19 @@
+filenames:
+  - /host-logs/auth.log
+  - /host-logs/syslog
+labels:
+  type: syslog
+---
+source: docker
+docker_host: http://docker-reader:2375
+container_name_regexp:
+  - '^/?evshary-services-(e2e-)?(gateway|portal)-[0-9]+$'
+labels:
+  type: caddy
+---
+source: docker
+docker_host: http://docker-reader:2375
+container_name_regexp:
+  - '^/?tutoring-(proxy|development-gateway)-[0-9]+$'
+labels:
+  type: nginx

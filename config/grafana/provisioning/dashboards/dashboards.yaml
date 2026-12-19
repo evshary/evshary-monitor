@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: Server monitor
+    folder: Server monitor
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards
