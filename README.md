@@ -53,6 +53,11 @@ docker compose exec reporter python reporter.py --test-notification
 另可設定 `POWER_ALERT_WATTS` 在 RAPL 平台功率持續超標時通知。
 事件每分鐘檢查一次。報告和警告會存於 `runtime/reports/`。
 未設定 Telegram 時仍會產生本機報告。
+設定 `TELEGRAM_ALERTS_ENABLED=false` 時，Telegram 僅傳送每日報告，
+異常事件保留本機紀錄並彙整至每日報告。
+
+定期 systemd 服務的正常啟停會彙整至每日報告，可透過
+`ROUTINE_SYSTEMD_SERVICES` 設定完整 unit 名稱（使用者服務加上 `user:`）。
 
 ## auditd
 

@@ -1,4 +1,5 @@
 """Daily reports and actionable alerts from Loki, Prometheus and host inventory."""
+from collections import Counter
 import datetime as dt
 import json
 import ipaddress
@@ -87,6 +88,10 @@ def telegram(message):
     return True
 
 
+def telegram_alerts_enabled():
+    return os.getenv("TELEGRAM_ALERTS_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
+
+
 def publish(kind, title, lines, state):
     now = dt.datetime.now(TZ)
     body = title + "\n" + "\n".join(lines)
@@ -94,7 +99,8 @@ def publish(kind, title, lines, state):
     path = OUT / f"{kind}-{stamp}.txt"
     path.write_text(body + "\n")
     print(json.dumps({"kind": kind, "text": body}, ensure_ascii=False), flush=True)
-    state.setdefault("pending", []).append(path.name)
+    if kind != "alert" or telegram_alerts_enabled():
+        state.setdefault("pending", []).append(path.name)
 
 
 def flush(state):
@@ -102,6 +108,10 @@ def flush(state):
         state["pending"] = []
         return
     for filename in list(state.get("pending", [])):
+        if filename.startswith("alert-") and not telegram_alerts_enabled():
+            state["pending"].remove(filename)
+            state_save(state)
+            continue
         try:
             telegram((OUT / filename).read_text())
         except Exception as exc:
@@ -118,6 +128,24 @@ def inventory():
     return result
 
 
+def routine_services():
+    return {name.strip() for name in os.getenv(
+        "ROUTINE_SYSTEMD_SERVICES",
+        "user:snap.firmware-updater.firmware-notifier.service",
+    ).split(",") if name.strip()}
+
+
+def routine_summary(current):
+    lines = []
+    for service in sorted(routine_services()):
+        unit = re.escape(service.removeprefix("user:"))
+        starts = count(JOURNAL, r"Started " + unit, "24h")
+        failures = count(JOURNAL, r"(Failed to start " + unit + "|" + unit + r": Failed with result)", "24h")
+        state = "失敗" if service in current["failed"] else "正常"
+        lines.append(f"  {service.removeprefix('user:')}：啟動 {starts} 次，失敗紀錄 {failures} 筆，目前 {state}")
+    return lines
+
+
 def check_inventory(current, previous):
     alerts = []
     if previous:
@@ -126,9 +154,9 @@ def check_inventory(current, previous):
             return {p for p in data["ports"] if not p.startswith(("127.", "[::1]:"))}
         if added := exposed(current) - exposed(previous):
             alerts.append("新增 TCP 監聽：" + ", ".join(sorted(added)))
-        if added := set(current["services"]) - set(previous["services"]):
-            alerts.append("新增 systemd 服務：" + ", ".join(sorted(added)))
-        if removed := set(previous["services"]) - set(current["services"]):
+        if added := set(current["services"]) - set(previous["services"]) - routine_services():
+            alerts.append("啟動 systemd 服務：" + ", ".join(sorted(added)))
+        if removed := set(previous["services"]) - set(current["services"]) - routine_services():
             alerts.append("停止 systemd 服務：" + ", ".join(sorted(removed)))
         for name, container in current["containers"].items():
             old = previous["containers"].get(name)
@@ -300,6 +328,22 @@ def service_summary(current, log_counts, error_counts):
     ]
 
 
+def alert_summary():
+    events = Counter()
+    since = time.time() - 86400
+    reports = [path for path in OUT.glob("alert-*.txt") if path.stat().st_mtime >= since]
+    for path in reports:
+        for line in path.read_text().splitlines()[1:]:
+            if line.strip():
+                events[line.strip()] += 1
+    lines = [f"最近 24 小時本機告警 {len(reports)} 則"]
+    for message, repeats in events.most_common(10):
+        lines.append(f"  {message[:250]}" + (f"（{repeats} 次）" if repeats > 1 else ""))
+    if len(events) > 10:
+        lines.append(f"  其餘 {len(events) - 10} 類事件可查閱本機告警紀錄")
+    return lines
+
+
 def daily(current):
     lines = [
         "主機指標涵蓋時間約 " + fmt(prom('count_over_time(up{job="node"}[24h])*15/3600'), " 小時"),
@@ -341,6 +385,9 @@ def daily(current):
         lines += [f"  {item['metric'].get('name', '?')}: {float(item['value'][1]):.1f}% (核心)" for item in top]
     top_errors = count(DOCKER, ERROR, "24h", "service")
     log_counts = loki(f"sum by(service)(count_over_time({DOCKER}[24h]))")
+    lines.extend(alert_summary())
+    lines.append("定期 systemd 服務（最近 24 小時）：")
+    lines.extend(routine_summary(current))
     lines.append("服務分組（最近 24 小時）：")
     lines.extend(service_summary(current, log_counts, top_errors))
     for item in sorted(top_errors, key=lambda x: float(x["value"][1]), reverse=True)[:5]:
