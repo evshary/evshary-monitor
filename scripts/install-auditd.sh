@@ -13,10 +13,17 @@ sudo tee /etc/audit/rules.d/evshary-monitor.rules >/dev/null <<'RULES'
 -w /etc/crontab -p wa -k evshary_persistence
 RULES
 expected_rules=9
+for path in /etc/hostname /etc/anacrontab /etc/systemd/user /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron/crontabs "$HOME/.config/systemd/user" "$HOME/.local/share/systemd/user"; do
+  if [[ -e "$path" ]]; then
+    printf '%s\n' "-w $path -p wa -k evshary_persistence" |
+      sudo tee -a /etc/audit/rules.d/evshary-monitor.rules >/dev/null
+    expected_rules=$((expected_rules + 1))
+  fi
+done
 if [[ -d "$HOME/.ssh" ]]; then
-  expected_rules=10
   printf '%s\n' "-w $HOME/.ssh/ -p wa -k evshary_ssh" |
     sudo tee -a /etc/audit/rules.d/evshary-monitor.rules >/dev/null
+  expected_rules=$((expected_rules + 1))
 fi
 # Ubuntu starts audit-rules.service as a dependency of auditd.
 # Request both units in one systemd transaction to avoid parallel rule loaders.
