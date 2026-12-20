@@ -131,7 +131,7 @@ def inventory():
 def routine_services():
     return {name.strip() for name in os.getenv(
         "ROUTINE_SYSTEMD_SERVICES",
-        "user:snap.firmware-updater.firmware-notifier.service",
+        "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service",
     ).split(",") if name.strip()}
 
 
