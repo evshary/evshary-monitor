@@ -8,15 +8,17 @@ sources:
     since_now: true
   docker:
     type: docker_logs
-    docker_host: http://docker-reader:2375
+    docker_host: unix:///docker-reader/vector.sock
     exclude_containers:
       - evshary-monitor-vector
       - evshary-monitor-loki
-      - evshary-monitor-docker-reader
       - evshary-monitor-prometheus
-      - evshary-monitor-cadvisor
       - evshary-monitor-node-exporter
       - evshary-monitor-grafana
+  docker_replay:
+    type: file
+    include: ["/docker-reader/replay/*.jsonl"]
+    read_from: beginning
   audit:
     type: file
     include: ["/host-logs/audit/audit.log"]
@@ -27,12 +29,20 @@ transforms:
     inputs: [journal]
     source: |
       .source = "journal"
+      .replayed = "false"
       .service = to_string(._SYSTEMD_UNIT) ?? to_string(.SYSLOG_IDENTIFIER) ?? "unknown"
+  replay_decode:
+    type: remap
+    inputs: [docker_replay]
+    source: |
+      . = parse_json!(string!(.message))
+      .timestamp = parse_timestamp!(string!(.timestamp), format: "%+")
   docker_labels:
     type: remap
-    inputs: [docker]
+    inputs: [docker, replay_decode]
     source: |
       .source = "docker"
+      .replayed = if .replayed == true { "true" } else { "false" }
       .service = to_string(.container_name) ?? "unknown"
       parsed, err = parse_json(to_string(.message) ?? "")
       if err == null && is_object(parsed) {
@@ -48,6 +58,7 @@ transforms:
     inputs: [audit]
     source: |
       .source = "audit"
+      .replayed = "false"
       .service = "auditd"
 sinks:
   metrics_exporter:
@@ -61,6 +72,7 @@ sinks:
     labels:
       source: "{{ source }}"
       service: "{{ service }}"
+      replayed: "{{ replayed }}"
     encoding:
       codec: json
     buffer:

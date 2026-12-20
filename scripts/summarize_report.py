@@ -1,13 +1,18 @@
 """Generate a bounded report summary using the host's existing Codex login."""
 import json
 import os
+import re
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-QUEUE = ROOT / "runtime/ai"
+QUEUE = ROOT / "runtime/ai/requests"
+RESULTS = ROOT / "runtime/ai/results"
+MAX_REQUEST_BYTES = 65536
+JOB_NAME = re.compile(r"request-[0-9]{8}-[0-9]{6}-[0-9]{6}\.json")
 SCHEMA = {
     "type": "object",
     "properties": {"summary": {"type": "array", "items": {"type": "string"}}},
@@ -17,24 +22,50 @@ SCHEMA = {
 
 
 def write_json(path, value):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False))
-    temp.replace(path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as temp:
+        temporary = Path(temp.name)
+        json.dump(value, temp, ensure_ascii=False)
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_request(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_REQUEST_BYTES:
+            raise ValueError("Invalid request file")
+        data = handle.read(MAX_REQUEST_BYTES + 1)
+        if len(data) > MAX_REQUEST_BYTES:
+            raise ValueError("Oversized request")
+    job = json.loads(data)
+    if not isinstance(job, dict) or not isinstance(job.get("facts"), dict) or not isinstance(job.get("expires"), (int, float)):
+        raise ValueError("Invalid request")
+    return job
 
 
 def run():
     QUEUE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    RESULTS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for path in RESULTS.glob("result-*.json"):
+        if time.time() - path.stat().st_mtime > 86400:
+            path.unlink(missing_ok=True)
     for job_path in sorted(QUEUE.glob("request-*.json")):
-        result_path = QUEUE / job_path.name.replace("request-", "result-")
+        if not JOB_NAME.fullmatch(job_path.name):
+            job_path.unlink(missing_ok=True)
+            continue
+        result_path = RESULTS / job_path.name.replace("request-", "result-")
         if result_path.exists():
             job_path.unlink(missing_ok=True)
             continue
         try:
-            job = json.loads(job_path.read_text())
+            job = read_request(job_path)
             expires = job["expires"]
         except FileNotFoundError:
             continue
-        except (ValueError, KeyError):
+        except (OSError, ValueError, KeyError):
             write_json(result_path, {"error": "InvalidRequest"})
             job_path.unlink(missing_ok=True)
             continue
@@ -59,7 +90,7 @@ def run():
             command = [
                 os.getenv("MONITOR_CODEX_BIN", str(Path.home() / ".local/bin/codex")),
                 "--ask-for-approval", "never", "exec", "--sandbox", "read-only",
-                "--ignore-user-config", "--disable", "shell_tool", "--disable", "unified_exec",
+                "--ignore-user-config", "--no-subagents", "--disable", "shell_tool", "--disable", "unified_exec",
                 "-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="low"',
                 "--skip-git-repo-check", "--ephemeral", "--color", "never",
                 "--output-schema", str(schema), "-o", str(output), "-",

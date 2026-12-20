@@ -31,6 +31,33 @@ def collect_container_stats():
     temp.replace(target)
 
 
+def collect_host_metrics():
+    device, fstype = run("findmnt", "-no", "SOURCE,FSTYPE", "-T", "/").strip().split()
+    stat = os.statvfs("/")
+    labels = f'device={json.dumps(device)},device_error="",fstype={json.dumps(fstype)},mountpoint="/"'
+    metrics = {
+        "size_bytes": stat.f_frsize * stat.f_blocks,
+        "avail_bytes": stat.f_frsize * stat.f_bavail,
+        "free_bytes": stat.f_frsize * stat.f_bfree,
+        "files": stat.f_files,
+        "files_free": stat.f_ffree,
+        "readonly": int(bool(stat.f_flag & os.ST_RDONLY)),
+    }
+    lines = [f"node_filesystem_{name}{{{labels}}} {number}" for name, number in metrics.items()]
+    network_fields = ("receive_bytes", "receive_packets", "receive_errs", "receive_drop",
+                      "receive_fifo", "receive_frame", "receive_compressed", "receive_multicast",
+                      "transmit_bytes", "transmit_packets", "transmit_errs", "transmit_drop",
+                      "transmit_fifo", "transmit_colls", "transmit_carrier", "transmit_compressed")
+    for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+        interface, values = line.split(":", 1)
+        for field, number in zip(network_fields, values.split()):
+            lines.append(f"node_network_{field}_total{{device={json.dumps(interface.strip())}}} {number}")
+    target = OUTPUT.parent / "host.prom"
+    temp = target.with_suffix(".tmp")
+    temp.write_text("\n".join(lines) + "\n")
+    temp.replace(target)
+
+
 def collect():
     ports = sorted({line.split()[3] for line in run("ss", "-H", "-lnt").splitlines()})
     services = sorted(line.split()[0] for line in run(
@@ -42,43 +69,72 @@ def collect():
     services += ["user:" + line.split()[0] for line in run(
         "systemctl", "--user", "list-units", "--type=service", "--state=running",
         "--plain", "--no-legend", "--no-pager").splitlines()
-        if line.strip() and not line.startswith(("evshary-monitor-host.", "evshary-monitor-ai."))]
+        if line.strip() and not line.startswith(("evshary-monitor-host.", "evshary-monitor-ai.", "evshary-monitor-watchdog."))]
     failed += ["user:" + line.split()[0] for line in run(
         "systemctl", "--user", "list-units", "--type=service", "--state=failed",
         "--plain", "--no-legend", "--no-pager").splitlines() if line.strip()]
     containers = {}
-    for line in run("docker", "ps", "-a", "--format", "{{json .}}").splitlines():
+    container_ids = {}
+    for line in run("docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}").splitlines():
         item = json.loads(line)
         monitor_project = "com.docker.compose.project=evshary-monitor" in item.get("Labels", "").split(",")
         if not monitor_project and not item["Names"].startswith("evshary-monitor-"):
+            container_ids[item["ID"]] = item["Names"]
             containers[item["Names"]] = {"state": item["State"], "status": item["Status"],
                                          "ports": item["Ports"]}
-    if containers:
-        inspect = run("docker", "inspect", "--format",
-                      '{{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}',
-                      *containers)
-        for line in inspect.splitlines():
-            name, started, restarts, health = line.split()
-            container = containers.get(json.loads(name).lstrip("/"))
+    if container_ids:
+        inspect = subprocess.run(
+            ["docker", "inspect", "--format",
+             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}}',
+             *container_ids],
+            text=True, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if inspect.returncode and "No such" not in inspect.stderr:
+            raise RuntimeError("Docker inspect unavailable")
+        if inspect.returncode and "template parsing error" in inspect.stderr:
+            raise RuntimeError("Docker inspect template failed")
+        checked = {}
+        for line in inspect.stdout.splitlines():
+            container_id, name, started, restarts, health = line.split()
+            container = containers.get(container_ids.get(container_id))
             if container is not None:
                 container.update(started=json.loads(started), restarts=int(restarts), health=health)
+                checked[json.loads(name).lstrip("/")] = container
+        containers = checked
     hashes = {}
     for path in [Path("/etc/passwd"), Path("/etc/group"), Path("/etc/ssh/sshd_config"),
-                 Path.home() / ".ssh/authorized_keys", Path("/etc/crontab")]:
+                 Path.home() / ".ssh/authorized_keys", Path("/etc/crontab"), Path("/etc/anacrontab"),
+                 Path("/etc/hostname"), Path("/etc/machine-info")]:
         if path.is_file() and os.access(path, os.R_OK):
             hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for directory in [Path("/etc/systemd/system"), Path("/etc/systemd/user"),
+                      Path.home() / ".config/systemd/user", Path.home() / ".local/share/systemd/user",
+                      Path("/etc/cron.d"), Path("/etc/cron.hourly"), Path("/etc/cron.daily"),
+                      Path("/etc/cron.weekly"), Path("/etc/cron.monthly")]:
+        if directory.is_dir():
+            digest = hashlib.sha256()
+            for path in sorted(directory.rglob("*")):
+                if path.is_symlink():
+                    digest.update(str(path.relative_to(directory)).encode() + os.readlink(path).encode())
+                elif path.is_file() and os.access(path, os.R_OK):
+                    digest.update(str(path.relative_to(directory)).encode() + hashlib.sha256(path.read_bytes()).digest())
+            hashes[str(directory)] = digest.hexdigest()
+    try:
+        crontab = run("crontab", "-l")
+    except subprocess.SubprocessError:
+        crontab = ""
+    hashes["user:crontab"] = hashlib.sha256(crontab.encode()).hexdigest()
     try:
         upgrades = run("apt", "list", "--upgradable").splitlines()
         pending_updates = sum("[upgradable from:" in line for line in upgrades)
         security_updates = sum("[upgradable from:" in line and re.search(r"/[^ ]*-security", line) is not None for line in upgrades)
     except subprocess.SubprocessError:
         pending_updates = security_updates = None
-    result = {"time": time.time(), "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
+    result = {"inventory_schema": 2, "time": time.time(), "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes,
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:
         alerts = run("docker", "exec", "evshary-monitor-crowdsec-1", "cscli",
-                     "alerts", "list", "--since", "24h", "-o", "json")
+                     "alerts", "list", "--since", "24h", "--limit", "0", "-o", "json")
         result["crowdsec"] = json.loads(alerts) or []
     except (subprocess.SubprocessError, json.JSONDecodeError):
         result["crowdsec"] = None
@@ -87,6 +143,7 @@ def collect():
     temp.write_text(json.dumps(result, ensure_ascii=False))
     temp.replace(OUTPUT)
     collect_container_stats()
+    collect_host_metrics()
     subprocess.run(["logger", "-t", "evshary-monitor-host", "evshary-monitor host collection heartbeat"], check=True)
 
 

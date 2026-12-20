@@ -1,5 +1,8 @@
 """Daily reports and actionable alerts from Loki, Prometheus and host inventory."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import hashlib
 import datetime as dt
 import json
 import ipaddress
@@ -15,7 +18,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 OUT = Path("/reports")
 STATE = OUT / "state.json"
-AI_DIR = Path("/ai")
+AI_REQUESTS = Path("/ai/requests")
+AI_RESULTS = Path("/ai/results")
 try:
     TZ = ZoneInfo(os.getenv("TZ", "Asia/Taipei"))
 except ZoneInfoNotFoundError:
@@ -119,7 +123,7 @@ def flush(state):
     if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
         state["pending"] = []
         return
-    for filename in list(state.get("pending", [])):
+    for filename in sorted(state.get("pending", []), key=lambda item: not item.startswith("alert-"))[:10]:
         if filename.startswith("alert-") and not telegram_alerts_enabled():
             state["pending"].remove(filename)
             state_save(state)
@@ -184,6 +188,8 @@ def check_inventory(current, previous):
             if not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
                 alerts.append(f"容器移除 {name}")
         for name in current["hashes"].keys() | previous["hashes"].keys():
+            if current.get("inventory_schema", 1) != previous.get("inventory_schema", 1) and name not in previous["hashes"]:
+                continue
             if current["hashes"].get(name) != previous["hashes"].get(name):
                 alerts.append(f"重要設定異動 {name}")
         for name in set(current["failed"]) - set(previous["failed"]):
@@ -230,31 +236,63 @@ def ssh_summary():
     return [f"SSH 成功登入 {trusted_count + other_count} 次（可信裝置 {trusted_count} 次，其他 {other_count} 次）", *sorted(details)]
 
 
+def new_log_events(state, name, selector, pattern):
+    end = time.time_ns()
+    cursor = int(state.get(name + "_cursor", end - 180 * 10**9))
+    cursor = min(cursor, end)
+    # A short overlap catches delayed ingestion; stable event IDs avoid repeats.
+    start = min(end, max(0, int(state.get(name + "_next_start", cursor - 120 * 10**9))))
+    seen = {key: timestamp for key, timestamp in state.get(name + "_seen", {}).items()
+            if timestamp >= min(start, end - 120 * 10**9)}
+    data = request("http://loki:3100/loki/api/v1/query_range", {
+        "query": selector + " |~ " + json.dumps(pattern),
+        "start": start, "end": end, "limit": 5000, "direction": "forward",
+    })
+    events = sorted((int(timestamp), line) for stream in data["data"]["result"]
+                    for timestamp, line in stream["values"])
+    fresh = []
+    for timestamp, line in events:
+        key = f"{timestamp}:{hashlib.sha256(line.encode()).hexdigest()[:20]}"
+        if key not in seen:
+            seen[key] = timestamp
+            fresh.append((timestamp, line))
+    if len(events) >= 5000:
+        # Continue on the next pass without consuming the same overlap page.
+        state[name + "_next_start"] = events[-1][0] + 1
+    else:
+        state[name + "_cursor"] = end
+        state.pop(name + "_next_start", None)
+    state[name + "_seen"] = dict(sorted(seen.items(), key=lambda item: item[1])[-20000:])
+    return fresh
+
+
 def recent_log_alerts(state):
     alerts = []
-    since = time.time() - 180
-    start = int(since * 1e9)
-    end = int(time.time() * 1e9)
-    expression = SSH + " |~ " + json.dumps(ACCEPTED)
-    data = request("http://loki:3100/loki/api/v1/query_range",
-                   {"query": expression, "start": start, "end": end, "limit": 500})
-    seen = state.setdefault("ssh_seen", {})
-    seen = {key: value for key, value in seen.items() if value >= since - 60}
-    for stream in data["data"]["result"]:
-        for timestamp, line in stream["values"]:
-            match = re.search(SSH_SUCCESS, line)
-            if match and timestamp not in seen:
-                method, user, address = match.groups()
-                if not trusted_ssh(method, user, address):
-                    alerts.append(f"SSH 登入成功，帳號 {user}，來源 {address}，驗證 {method}")
-                seen[timestamp] = int(timestamp) / 1e9
-    state["ssh_seen"] = seen
+    for _, line in new_log_events(state, "ssh_success", SSH, ACCEPTED):
+        match = re.search(SSH_SUCCESS, line)
+        if match:
+            method, user, address = match.groups()
+            if not trusted_ssh(method, user, address):
+                alerts.append(f"SSH 登入成功，帳號 {user}，來源 {address}，驗證 {method}")
     failures = count(SSH, FAILED, "5m")
     if failures >= 10 and not state.get("ssh_burst"):
         alerts.append(f"SSH 5 分鐘內登入失敗 {failures} 次")
     state["ssh_burst"] = failures >= 10
+    audit_events = new_log_events(state, "audit_event", '{source="audit"}',
+                                  r'evshary_(identity|ssh|privilege|persistence)')
+    audit_keys = Counter()
+    audit_ids = set()
+    for timestamp, line in audit_events:
+        match = re.search(r'evshary_(identity|ssh|privilege|persistence)', line)
+        event = re.search(r'audit\([0-9.]+:[0-9]+\)', line)
+        if match:
+            key = (event[0] if event else timestamp, match[1])
+            if key not in audit_ids:
+                audit_ids.add(key)
+                audit_keys[match[1]] += 1
+    if audit_keys:
+        alerts.append("偵測到 auditd 安全設定異動（" + ", ".join(f"{key} {n} 筆" for key,n in audit_keys.items()) + "）")
     checks = {
-        "偵測到 auditd 安全設定異動": ('{source="audit"}', r'evshary_(identity|ssh|privilege|persistence)', 1),
         "Ubuntu OOM 記錄": (JOURNAL, r'(?i)out of memory|oom-kill|killed process [0-9]+', 1),
         "Docker 錯誤突增": (DOCKER, ERROR, 20),
     }
@@ -276,6 +314,10 @@ def metric_alerts(state):
         "RAM 使用率超過 90%": '100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90',
         "根磁碟使用率超過 90%": '100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 90',
         "監控採集目標離線": 'up{job=~"node|loki|vector"} == 0',
+        "主機指標採集失敗": 'node_scrape_collector_success{collector=~"cpu|meminfo|hwmon|rapl|textfile"} == 0',
+        "RAPL 資料缺失": 'absent(node_rapl_psys_joules_total)',
+        "根磁碟指標缺失": 'absent(node_filesystem_size_bytes{mountpoint="/"})',
+        "Vector 日誌遺失": 'sum(increase(vector_component_discarded_events_total[5m])) > 0',
         "容器資源資料過期": 'time() - node_textfile_mtime_seconds{file=~".*containers.prom"} > 180',
         "CPU 溫度超過 90°C": 'max(node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}) > 90',
     }
@@ -419,6 +461,29 @@ def is_test_service(name):
     return bool(re.search(r"(?:-run-|^healthcheck-smoke-|^synthetic-proxy-|^evshary-services-e2e-)", name))
 
 
+def error_category(message):
+    patterns = (
+        (r"(?i)failed to query external DNS server|DNS.*timeout", "DNS 查詢失敗"),
+        (r"(?i)restart canceled", "Docker 取消重新啟動"),
+        (r"(?i)terminating connection due to administrator command", "資料庫管理操作中斷連線"),
+        (r"(?i)duplicate key value violates unique constraint", "資料庫唯一鍵衝突"),
+        (r"(?i)apparmor.*denied", "AppArmor 拒絕存取"),
+        (r"(?i)out of memory|oom-kill", "記憶體不足"),
+        (r"(?i)connection refused", "連線遭拒"),
+        (r"(?i)timed? out|timeout", "連線或操作逾時"),
+        (r"(?i)vaInitialize failed", "圖形加速初始化失敗"),
+        (r"(?i)Touch jump detected", "觸控板輸入錯誤"),
+    )
+    for pattern, category in patterns:
+        if re.search(pattern, message):
+            return category
+    if match := re.search(r'error_type=([A-Za-z]{1,40}(?:Error|Exception))\b', message):
+        return match[1]
+    if match := re.search(r'(?:HTTP/[0-9.]+["\s]+|HTTP\s+)(5[0-9]{2})\b', message):
+        return "HTTP " + match[1]
+    return "其他錯誤關鍵字（詳細內容見本機報告）"
+
+
 def error_section(categories, current):
     lines = []
     facts = []
@@ -447,7 +512,7 @@ def error_section(categories, current):
                 suffix = f"（抽樣中 {repeats} 次）" if repeats > 1 else ""
                 lines.append(f"    · {latest} {message}{suffix}")
                 facts.append({"source": source, "service": redact(service),
-                              "count": count_service, "test": test, "example": redact(message, 150)})
+                              "count": count_service, "test": test, "category": error_category(message)})
         if len(results) > 3:
             lines.append(f"  另有 {len(results)-3} 個來源，可於 Grafana Explore 查看")
     if total:
@@ -540,7 +605,7 @@ def daily(current):
         "max_cpu_temperature": temperature, "platform_kwh": energy["psys"],
         "platform_recent_watts": power["psys"], "coverage_hours": coverage,
         "groups": groups, "error_samples": error_facts,
-        "alerts": [redact(line, 160) for line in recent_alerts[:7]],
+        "alert_summary": recent_alerts[0],
     }
     fallback = [
         f"服務運行 {running} 個，systemd 失敗 {failed} 個、容器不健康 {unhealthy} 個。",
@@ -566,14 +631,14 @@ def prepare_report(current, now):
     draft.update({"id": job_id, "date": str(now.date()), "created": time.time(),
                   "title": f"📋 伺服器每日報告｜{now:%Y-%m-%d %H:%M}"})
     if ai_summary_enabled():
-        AI_DIR.mkdir(exist_ok=True)
-        write_json(AI_DIR / f"request-{job_id}.json",
+        AI_REQUESTS.mkdir(exist_ok=True)
+        write_json(AI_REQUESTS / f"request-{job_id}.json",
                    {"facts": draft["facts"], "expires": time.time() + 180})
     return draft
 
 
 def finish_report(draft):
-    result_path = AI_DIR / f"result-{draft['id']}.json"
+    result_path = AI_RESULTS / f"result-{draft['id']}.json"
     if ai_summary_enabled() and not result_path.exists() and time.time() - draft["created"] < 180:
         return None
     summary = draft["fallback"]
@@ -586,8 +651,7 @@ def finish_report(draft):
                 heading = "✨ AI 摘要"
         except (ValueError, OSError, TypeError):
             pass
-    for path in (AI_DIR / f"request-{draft['id']}.json", result_path):
-        path.unlink(missing_ok=True)
+    (AI_REQUESTS / f"request-{draft['id']}.json").unlink(missing_ok=True)
     return [heading, *("• " + line for line in summary), "", *draft["lines"]]
 
 
@@ -611,47 +675,90 @@ def main():
         print(f"Report preview saved to {path}")
         return
     state = state_load()
+    executor = ThreadPoolExecutor(max_workers=1)
+    draft_future = None
     while True:
         now = dt.datetime.now(TZ)
-        try:
+        alerts = []
+        errors = state.setdefault("health_errors", {})
+        current = None
+
+        def check(name, operation):
+            # A failed check must not consume events or suppress unrelated checks.
+            working = deepcopy(state)
+            try:
+                result = operation(working)
+            except Exception as exc:
+                detail = type(exc).__name__
+                if errors.get(name) != detail:
+                    alerts.append(f"監控採集異常：{name} ({detail})")
+                errors[name] = detail
+                return None
+            state.update(working)
+            errors.pop(name, None)
+            return result
+
+        def inventory_check(working):
             current = inventory()
-            alerts = check_inventory(current, state.get("inventory"))
-            alerts += recent_log_alerts(state)
-            alerts += metric_alerts(state)
-            alerts += crowdsec_alerts(current, state)
-            if current["crowdsec"] is None and not state.get("crowdsec_unavailable"):
-                alerts.append("CrowdSec 安全事件暫時無法讀取")
-            state["crowdsec_unavailable"] = current["crowdsec"] is None
-            heartbeat_missing = count(JOURNAL, "evshary-monitor host collection heartbeat", "5m") == 0
-            if heartbeat_missing and not state.get("journal_missing"):
-                alerts.append("5 分鐘未收到 Ubuntu 採集心跳")
-            state["journal_missing"] = heartbeat_missing
-            if alerts:
-                publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state)
-            state["inventory"] = current
-            if not state.get("daily_draft") and ("--report-now" in sys.argv or (
+            changes = check_inventory(current, working.get("inventory"))
+            changes += crowdsec_alerts(current, working)
+            if current["crowdsec"] is None and not working.get("crowdsec_unavailable"):
+                changes.append("CrowdSec 安全事件暫時無法讀取")
+            working["crowdsec_unavailable"] = current["crowdsec"] is None
+            if not current.get("auditd") and not working.get("auditd_unavailable"):
+                changes.append("auditd 系統安全稽核未運行")
+            working["auditd_unavailable"] = not current.get("auditd")
+            working["inventory"] = current
+            return current, changes
+
+        if result := check("主機與 CrowdSec", inventory_check):
+            current, changes = result
+            alerts.extend(changes)
+        alerts.extend(check("日誌", recent_log_alerts) or [])
+        alerts.extend(check("數值指標", metric_alerts) or [])
+
+        def heartbeat(working):
+            missing = count(JOURNAL, "evshary-monitor host collection heartbeat", "5m") == 0
+            previous = working.get("journal_missing")
+            working["journal_missing"] = missing
+            return ["5 分鐘未收到 Ubuntu 採集心跳"] if missing and not previous else []
+
+        alerts.extend(check("Ubuntu 日誌心跳", heartbeat) or [])
+        # Restore the shared error map; check snapshots may contain a stale copy.
+        state["health_errors"] = errors
+        if alerts:
+            publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state)
+        if current is not None and draft_future is None and not state.get("daily_draft") and (
+            "--report-now" in sys.argv or (
                 now.hour >= int(os.getenv("REPORT_HOUR", "9")) and state.get("report_date") != str(now.date())
-            )):
-                state["daily_draft"] = prepare_report(current, now)
-                state_save(state)
-            if draft := state.get("daily_draft"):
-                if (lines := finish_report(draft)) is not None:
-                    publish("daily", draft["title"], lines, state)
-                    state["report_date"] = draft["date"]
-                    state.pop("daily_draft")
-            state["health_error"] = ""
-            state_save(state)
-        except Exception as exc:
-            detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-            if state.get("health_error") != detail:
-                publish("alert", "監控採集異常", [detail], state)
-                state["health_error"] = detail
-                state_save(state)
+            )
+        ):
+            draft_future = executor.submit(prepare_report, current, now)
+        if draft_future is not None and draft_future.done():
+            try:
+                state["daily_draft"] = draft_future.result()
+                errors.pop("每日報告", None)
+            except Exception as exc:
+                detail = type(exc).__name__
+                if errors.get("每日報告") != detail:
+                    publish("alert", "每日報告產生異常", [detail], state)
+                errors["每日報告"] = detail
+            draft_future = None
+        if draft := state.get("daily_draft"):
+            if (lines := finish_report(draft)) is not None:
+                publish("daily", draft["title"], lines, state)
+                state["report_date"] = draft["date"]
+                state.pop("daily_draft")
+        state_save(state)
+        write_json(OUT / "heartbeat.json", {"time": time.time()})
         flush(state)
         for path in OUT.glob("*.txt"):
             if path.name not in state.get("pending", []) and time.time() - path.stat().st_mtime > 30 * 86400:
                 path.unlink()
-        if "--report-now" in sys.argv and not state.get("daily_draft"):
+        if "--report-now" in sys.argv and not state.get("daily_draft") and draft_future is None:
+            executor.shutdown(wait=False)
+            if errors.get("每日報告"):
+                raise SystemExit("Daily report generation failed")
             return
         time.sleep(5 if "--report-now" in sys.argv else 60)
 

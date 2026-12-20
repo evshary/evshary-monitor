@@ -10,10 +10,11 @@ Ubuntu 主機與 Docker 服務監控。收集日誌、系統資源、安全事�
 | Vector | 收集 journald、Docker 和 auditd 日誌 |
 | Loki | 日誌查詢與 30 天保留 |
 | Prometheus | 主機與容器數值監控，保留 30 天或 5 GB |
-| Node Exporter | CPU、記憶體、磁碟、溫度及 RAPL |
+| Node Exporter | CPU、記憶體、溫度及 RAPL；只掛載必要的 proc/sys 資料 |
+| Docker Reader | 主機端受限 Unix Socket，提供日誌及過濾後的容器 metadata |
 | Docker Stats | 透過主機端每分鐘採集容器 CPU、RAM |
 | CrowdSec | SSH、Linux 及 Caddy/Nginx 攻擊模式告警 |
-| Grafana | localhost 的監控介面 |
+| Grafana | localhost 與選用的 Tailscale IP 限制入口 |
 | Reporter | 每日報告、異常通知與 Telegram 傳送 |
 
 ## 啟動
@@ -22,18 +23,26 @@ Ubuntu 主機與 Docker 服務監控。收集日誌、系統資源、安全事�
 
 1. 複製 `.env.example` 為 `.env`，設定 Grafana 密碼及 Telegram 參數。
 2. 建立本機報告及資料目錄。
-3. 啟動 Compose 與主機採集 timer。
+3. 啟動主機端採集與 Docker Reader，再啟動 Compose。
 
 ```sh
 mkdir -p runtime/inventory runtime/reports
 chmod 700 runtime runtime/reports
 chmod 600 .env
-docker compose up -d
 ./scripts/install-host.sh
+docker compose up -d
 ```
 
 本機 Grafana：<http://127.0.0.1:3010/d/evshary-server>。
-使用者名稱為 `admin`，密碼見本機 `.env`。
+初次啟動的使用者名稱為 `admin`，初始密碼由本機 `.env` 設定；
+之後若在 Grafana 修改密碼，請使用更新後的密碼。
+
+若需透過 Tailscale 存取，設定 `COMPOSE_PROFILES=tailscale`、
+`GRAFANA_TAILSCALE_BIND`（主機 Tailscale IP 與 port）及
+`GRAFANA_TAILSCALE_ALLOWED_IP`（指定用戶端 IP）。`GRAFANA_PORT` 應維持在
+`127.0.0.1` 的本機入口。反向代理使用主機網路，直接綁定指定的 Tailscale IP 與
+port，依實際連線來源限制存取，再轉送至本機 Grafana。Loki 與 Prometheus
+維持在隔離的資料網路。
 
 ## Telegram
 
@@ -50,6 +59,8 @@ docker compose exec reporter python reporter.py --test-notification
 報告最上方為 AI 摘要，接著依安全、服務、錯誤及資源分區顯示；
 錯誤詳情呈現已遮蔽常見敏感資訊的日誌範例。
 AI 摘要透過主機已登入的 Codex CLI 執行，由獨立的使用者 systemd path unit 觸發。
+AI 僅接收結構化統計與錯誤分類，實際日誌範例保留於報告。
+請求和結果目錄分離，Reporter 對結果目錄僅有讀取權限。
 若 AI 未在期限內回覆，會使用規則摘要。可設定 `AI_SUMMARY_ENABLED=false` 停用 AI。
 可設定 `TRUSTED_SSH_IPS` 與 `TRUSTED_SSH_USERS`，
 將指定來源及帳號的 public key 登入彙整至每日報告，
@@ -59,6 +70,9 @@ AI 摘要透過主機已登入的 Codex CLI 執行，由獨立的使用者 syste
 未設定 Telegram 時仍會產生本機報告。
 設定 `TELEGRAM_ALERTS_ENABLED=false` 時，Telegram 僅傳送每日報告，
 異常事件保留本機紀錄並彙整至每日報告。
+獨立 Watchdog 每分鐘確認 Reporter 及主機採集心跳；可設定
+`MONITOR_HEARTBEAT_URL` 連至異地 dead-man's-switch 服務，
+以偵測整台主機關機或失聯。
 
 定期 systemd 服務的正常啟停會彙整至每日報告，可透過
 `ROUTINE_SYSTEMD_SERVICES` 設定完整 unit 名稱（使用者服務加上 `user:`）。
@@ -106,6 +120,9 @@ docker compose start reporter
 - 每日報告分別彙整課輔正式版、dev、evshary-services、E2E 與其他服務。
 - RAPL package 及 psys 的計量範圍可能重疊，分別顯示。
   整機實際電費需搭配具功率計量功能的智慧插座。
-- Docker 日誌目前從採集啟動時開始收集；未使用 stdout/stderr 的服務需另設來源。
-- Grafana 僅綁定 localhost，其餘監控服務使用 Compose 內部網路。
+- Docker 日誌初始採集自啟動時開始；Docker Reader 持久化個別容器的日誌位置，
+  重新接續時會透過 Vector 的檔案來源補收 Docker 保留的日誌，最多回溯 24 小時。
+  已移除且無剩餘日誌的容器無法回補；未使用 stdout/stderr 的服務需另設來源。
+- Grafana 本機入口綁定 localhost；選用的 Tailscale 反向代理限制指定來源。
+  Loki、Prometheus 和採集端使用隔離的監控資料網路。
 - 報告及監控資料儲存在本機，需要異地備份才能抵禦主機被入侵後的資料刪除。

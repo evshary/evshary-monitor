@@ -2,20 +2,22 @@ name: evshary-monitor
 services:
   loki:
     image: grafana/loki:3.7.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp"]
     command: -config.file=/etc/loki/config.yaml
     volumes:
       - ./config/loki.yaml:/etc/loki/config.yaml:ro
       - loki:/loki
-    restart: unless-stopped
-  docker-reader:
-    image: nginx:1.30.9-alpine
-    volumes:
-      - ./config/docker-reader.conf:/etc/nginx/nginx.conf:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks: [docker-read]
+    networks: [monitor-data]
     restart: unless-stopped
   vector:
     image: timberio/vector:0.53.0-debian
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp"]
     user: "0:0"
     command: ["--config", "/etc/vector/vector.yaml"]
     volumes:
@@ -23,29 +25,51 @@ services:
       - /var/log/journal:/var/log/journal:ro
       - /run/log/journal:/run/log/journal:ro
       - /etc/machine-id:/etc/machine-id:ro
-      - /var/log:/host-logs:ro
+      - /var/log/audit:/host-logs/audit:ro
       - vector:/var/lib/vector
-    networks: [default, docker-read]
-    depends_on: [loki, docker-reader]
+      - ./runtime/docker-reader:/docker-reader:ro
+    depends_on: [loki]
+    networks: [monitor-data]
     restart: unless-stopped
   node-exporter:
     image: prom/node-exporter:v1.11.1
     user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     command:
       - --path.rootfs=/host
       - --path.procfs=/host/proc
       - --path.sysfs=/host/sys
+      - --collector.disable-defaults
+      - --collector.cpu
+      - --collector.stat
+      - --collector.meminfo
+      - --collector.loadavg
+      - --collector.vmstat
+      - --collector.diskstats
       - --collector.rapl
       - --collector.hwmon
+      - --collector.powersupplyclass
+      - --collector.textfile
       - --collector.textfile.directory=/inventory
-      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($|/)
-    pid: host
     volumes:
-      - /:/host:ro,rslave
+      - /proc/stat:/host/proc/stat:ro
+      - /proc/cpuinfo:/host/proc/cpuinfo:ro
+      - /proc/meminfo:/host/proc/meminfo:ro
+      - /proc/loadavg:/host/proc/loadavg:ro
+      - /proc/vmstat:/host/proc/vmstat:ro
+      - /proc/diskstats:/host/proc/diskstats:ro
+      - /sys:/host/sys:ro
       - ./runtime/inventory:/inventory:ro
+    networks: [monitor-data]
     restart: unless-stopped
   prometheus:
     image: prom/prometheus:v3.10.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp"]
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=30d
@@ -53,9 +77,14 @@ services:
     volumes:
       - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus:/prometheus
+    networks: [monitor-data]
     restart: unless-stopped
   grafana:
     image: grafana/grafana:12.4.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp"]
     ports:
       - "${GRAFANA_PORT:-127.0.0.1:3010}:3000"
     environment:
@@ -66,9 +95,30 @@ services:
       - grafana:/var/lib/grafana
       - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks: [monitor-data, grafana-ui]
+    restart: unless-stopped
+  grafana-access:
+    image: nginx:1.30.9-alpine
+    profiles: [tailscale]
+    user: "101:101"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["envsubst '$$GRAFANA_TAILSCALE_BIND $$GRAFANA_TAILSCALE_ALLOWED_IP $$GRAFANA_PORT' < /etc/nginx/grafana-access.conf.template > /tmp/nginx.conf && exec nginx -c /tmp/nginx.conf -g 'daemon off;'"]
+    environment:
+      GRAFANA_TAILSCALE_BIND: "${GRAFANA_TAILSCALE_BIND:-127.0.0.1:3011}"
+      GRAFANA_TAILSCALE_ALLOWED_IP: "${GRAFANA_TAILSCALE_ALLOWED_IP:-127.0.0.1}"
+      GRAFANA_PORT: "${GRAFANA_PORT:-127.0.0.1:3010}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:uid=101,gid=101,mode=0700"]
+    network_mode: host
+    volumes:
+      - ./config/grafana-access.conf.template:/etc/nginx/grafana-access.conf.template:ro
+    depends_on: [grafana]
     restart: unless-stopped
   crowdsec:
     image: crowdsecurity/crowdsec:v1.7.6
+    security_opt: [no-new-privileges:true]
     environment:
       COLLECTIONS: crowdsecurity/linux crowdsecurity/sshd crowdsecurity/caddy crowdsecurity/nginx
       DISABLE_ONLINE_API: "true"
@@ -78,15 +128,20 @@ services:
       - /var/log:/host-logs:ro
       - crowdsec-config:/etc/crowdsec
       - crowdsec-data:/var/lib/crowdsec/data
-    networks: [default, docker-read]
+      - ./runtime/docker-reader:/docker-reader:ro
     restart: unless-stopped
   reporter:
     image: python:3.13-alpine
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp"]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     working_dir: /app
     command: ["python", "-u", "reporter.py"]
     environment:
       PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
       TZ: "${TZ:-Asia/Taipei}"
       REPORT_HOUR: "${REPORT_HOUR:-9}"
       AI_SUMMARY_ENABLED: "${AI_SUMMARY_ENABLED:-true}"
@@ -101,12 +156,15 @@ services:
       - ./scripts/reporter.py:/app/reporter.py:ro
       - ./runtime/inventory:/inventory:ro
       - ./runtime/reports:/reports
-      - ./runtime/ai:/ai
+      - ./runtime/ai/requests:/ai/requests
+      - ./runtime/ai/results:/ai/results:ro
     depends_on: [prometheus, loki]
+    networks: [monitor-data, default]
     restart: unless-stopped
 networks:
-  docker-read:
+  monitor-data:
     internal: true
+  grafana-ui:
 volumes:
   loki:
   vector:
