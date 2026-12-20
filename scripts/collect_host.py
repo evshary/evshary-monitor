@@ -42,7 +42,7 @@ def collect():
     services += ["user:" + line.split()[0] for line in run(
         "systemctl", "--user", "list-units", "--type=service", "--state=running",
         "--plain", "--no-legend", "--no-pager").splitlines()
-        if line.strip() and not line.startswith("evshary-monitor-host.")]
+        if line.strip() and not line.startswith(("evshary-monitor-host.", "evshary-monitor-ai."))]
     failed += ["user:" + line.split()[0] for line in run(
         "systemctl", "--user", "list-units", "--type=service", "--state=failed",
         "--plain", "--no-legend", "--no-pager").splitlines() if line.strip()]

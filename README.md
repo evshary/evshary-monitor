@@ -46,7 +46,11 @@ docker compose up -d --force-recreate reporter
 docker compose exec reporter python reporter.py --test-notification
 ```
 
-每天台灣時間 09:00 產生報告，可用 `REPORT_HOUR` 調整。
+每天台灣時間 09:00 開始產生報告，可用 `REPORT_HOUR` 調整。
+報告最上方為 AI 摘要，接著依安全、服務、錯誤及資源分區顯示；
+錯誤詳情呈現已遮蔽常見敏感資訊的日誌範例。
+AI 摘要透過主機已登入的 Codex CLI 執行，由獨立的使用者 systemd path unit 觸發。
+若 AI 未在期限內回覆，會使用規則摘要。可設定 `AI_SUMMARY_ENABLED=false` 停用 AI。
 可設定 `TRUSTED_SSH_IPS` 與 `TRUSTED_SSH_USERS`，
 將指定來源及帳號的 public key 登入彙整至每日報告，
 其他成功登入保留即時告警。
@@ -77,6 +81,13 @@ systemctl --user status evshary-monitor-host.timer
 ls -lt runtime/reports/
 ```
 
+可先生成本機預覽（不發送通知）：
+
+```sh
+docker compose exec -T reporter python reporter.py --preview
+```
+
+預覽位於 `runtime/reports/preview-daily.txt`。
 手動重新產生報告時，暫停常駐 reporter 避免同時更新告警狀態。
 
 ```sh

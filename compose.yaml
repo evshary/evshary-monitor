@@ -89,6 +89,7 @@ services:
       PYTHONUNBUFFERED: "1"
       TZ: "${TZ:-Asia/Taipei}"
       REPORT_HOUR: "${REPORT_HOUR:-9}"
+      AI_SUMMARY_ENABLED: "${AI_SUMMARY_ENABLED:-true}"
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
       TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
       TELEGRAM_ALERTS_ENABLED: "${TELEGRAM_ALERTS_ENABLED:-true}"
@@ -100,6 +101,7 @@ services:
       - ./scripts/reporter.py:/app/reporter.py:ro
       - ./runtime/inventory:/inventory:ro
       - ./runtime/reports:/reports
+      - ./runtime/ai:/ai
     depends_on: [prometheus, loki]
     restart: unless-stopped
 networks:

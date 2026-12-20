@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 OUT = Path("/reports")
 STATE = OUT / "state.json"
+AI_DIR = Path("/ai")
 try:
     TZ = ZoneInfo(os.getenv("TZ", "Asia/Taipei"))
 except ZoneInfoNotFoundError:
@@ -80,9 +81,20 @@ def telegram(message):
     if not token or not chat:
         return False
     # Token stays in the request URL; avoid logging URL-bearing exceptions.
-    for start in range(0, len(message), 3500):
+    chunks = []
+    chunk = ""
+    for line in message.splitlines(keepends=True):
+        for start in range(0, len(line), 3000):
+            part = line[start:start + 3000]
+            if chunk and len((chunk + part).encode("utf-16-le")) // 2 > 3900:
+                chunks.append(chunk.rstrip())
+                chunk = ""
+            chunk += part
+    if chunk.strip():
+        chunks.append(chunk.rstrip())
+    for chunk in chunks:
         response = request(f"https://api.telegram.org/bot{token}/sendMessage",
-                           payload={"chat_id": chat, "text": message[start:start + 3500]})
+                           payload={"chat_id": chat, "text": chunk})
         if not response.get("ok"):
             raise RuntimeError("Telegram rejected the notification")
     return True
@@ -303,6 +315,7 @@ def service_group(name):
         ("tutoring-", "課輔正式版"),
         ("evshary-services-e2e-", "evshary-services E2E"),
         ("evshary-services-", "evshary-services"),
+        ("tzuchi-video-catalog-", "Baserow"),
     ):
         if name.startswith(prefix):
             return group
@@ -319,11 +332,11 @@ def service_summary(current, log_counts, error_counts):
     for results, field in [(log_counts, "logs"), (error_counts, "errors")]:
         for item in results:
             group = service_group(item["metric"].get("service", ""))
-            if group in groups:
-                groups[group][field] += int(float(item["value"][1]))
+            stats = groups.setdefault(group, {"running": 0, "unhealthy": 0, "logs": 0, "errors": 0})
+            stats[field] += int(float(item["value"][1]))
     return [
-        f"  {group}：運行 {stats['running']} 個，日誌 {stats['logs']} 筆，"
-        f"錯誤相關 {stats['errors']} 筆，健康檢查失敗 {stats['unhealthy']} 個"
+        f"  {'⚠️' if stats['unhealthy'] or stats['errors'] else '🟢' if stats['running'] else '⚪'} {group}｜運行 {stats['running']} 個"
+        f" · 日誌 {stats['logs']:,} · 錯誤相關 {stats['errors']:,} · 不健康 {stats['unhealthy']}"
         for group, stats in groups.items()
     ]
 
@@ -336,64 +349,246 @@ def alert_summary():
         for line in path.read_text().splitlines()[1:]:
             if line.strip():
                 events[line.strip()] += 1
-    lines = [f"最近 24 小時本機告警 {len(reports)} 則"]
-    for message, repeats in events.most_common(10):
+    lines = [f"• 過去 24 小時本機告警 {len(reports)} 則（當時規則）"]
+    for message, repeats in events.most_common(6):
         lines.append(f"  {message[:250]}" + (f"（{repeats} 次）" if repeats > 1 else ""))
-    if len(events) > 10:
-        lines.append(f"  其餘 {len(events) - 10} 類事件可查閱本機告警紀錄")
+    if len(events) > 6:
+        lines.append(f"  其餘 {len(events) - 6} 類事件可查閱本機告警紀錄")
     return lines
+
+
+def redact(text, max_length=230):
+    """Bound excerpts and remove common credentials, queries, and personal identifiers."""
+    text = " ".join(str(text).split())
+    text = re.sub(r'(?i)\b(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+', '[credential]', text)
+    text = re.sub(
+        r'(?i)\b(authorization|set-cookie|cookie|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|credential)\b["\']?\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)',
+        r'\1=[redacted]', text,
+    )
+    text = re.sub(r'(?i)(https?://[^\s/?]+(?:/[^\s?]*)?|/[^\s?]+)\?[^\s"\'<>]+', r'\1?[redacted]', text)
+    text = re.sub(r'(?i)\bhttps?://[^\s/@]+:[^\s/@]+@', 'https://[redacted]@', text)
+    text = re.sub(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b', '[email]', text)
+    text = re.sub(r'(?<![A-Za-z0-9])[A-Za-z0-9_+/=-]{32,}(?![A-Za-z0-9])', '[redacted]', text)
+    text = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', '[IP]', text)
+    text = re.sub(r"(?<=/)\d+(?=/|\s|[?\x22\x27]|$)", "[id]", text)
+    return text[:max_length]
+
+
+def log_message(line):
+    try:
+        message = json.loads(line).get("message", line)
+    except (ValueError, AttributeError):
+        message = line
+    if isinstance(message, str):
+        try:
+            nested = json.loads(message)
+            if isinstance(nested, dict):
+                req = nested.get("request")
+                if isinstance(req, dict) and nested.get("status"):
+                    return f"{req.get('method', '')} {req.get('uri', '')} → HTTP {nested['status']}"
+                return nested.get("message") or nested.get("msg") or message
+        except ValueError:
+            pass
+    if isinstance(message, str) and message.startswith("time="):
+        description = re.search(r'\bmsg="([^"]+)"', message)
+        reason = re.search(r'\berror="([^"]+)"', message)
+        if description:
+            return description[1] + (" — " + reason[1] if reason else "")
+    return message
+
+
+def examples(source, service, pipeline, limit=15):
+    selector = '{source=' + json.dumps(source) + ',service=' + json.dumps(service) + '}'
+    now = time.time()
+    data = request("http://loki:3100/loki/api/v1/query_range", {
+        "query": selector + pipeline, "start": int((now-86400)*1e9),
+        "end": int(now*1e9), "limit": limit, "direction": "backward",
+    })
+    messages = Counter()
+    latest = {}
+    for stream in data["data"]["result"]:
+        for timestamp, line in stream["values"]:
+            message = redact(log_message(line), 180)
+            messages[message] += 1
+            latest[message] = max(latest.get(message, 0), int(timestamp))
+    return [(message, repeats, dt.datetime.fromtimestamp(latest[message]/1e9, TZ).strftime("%H:%M"))
+            for message, repeats in messages.most_common(2)]
+
+
+def is_test_service(name):
+    return bool(re.search(r"(?:-run-|^healthcheck-smoke-|^synthetic-proxy-|^evshary-services-e2e-)", name))
+
+
+def error_section(categories, current):
+    lines = []
+    facts = []
+    total = 0
+    for label, source, results, pipeline in categories:
+        count_total = int(number(results) or 0)
+        total += count_total
+        test_count = sum(int(float(item["value"][1])) for item in results
+                         if source == "docker" and is_test_service(item["metric"].get("service", "")))
+        lines.append(f"• {label} {count_total:,} 筆" + (f"（其中測試 {test_count:,} 筆）" if test_count else ""))
+        ranked = sorted(results, key=lambda row: (
+            source == "docker" and row["metric"].get("service", "") in current["containers"],
+            float(row["value"][1])), reverse=True)
+        for item in ranked[:3]:
+            service = item["metric"].get("service", "")
+            count_service = int(float(item["value"][1]))
+            test = source == "docker" and is_test_service(service)
+            lines.append(f"  ↳ {service or '無服務標籤'}（{count_service:,} 筆" + (" · 測試）" if test else "）"))
+            try:
+                samples = examples(source, service, pipeline)
+            except Exception:
+                samples = []
+            if not samples:
+                lines.append("    未取得日誌範例，請至 Grafana Explore 查詢")
+            for message, repeats, latest in samples:
+                suffix = f"（抽樣中 {repeats} 次）" if repeats > 1 else ""
+                lines.append(f"    · {latest} {message}{suffix}")
+                facts.append({"source": source, "service": redact(service),
+                              "count": count_service, "test": test, "example": redact(message, 150)})
+        if len(results) > 3:
+            lines.append(f"  另有 {len(results)-3} 個來源，可於 Grafana Explore 查看")
+    if total:
+        lines.append("※ 錯誤關鍵字統計和 HTTP 5xx 可能重疊；範例為近期抽樣。")
+    return lines, facts
 
 
 def daily(current):
-    lines = [
-        "主機指標涵蓋時間約 " + fmt(prom('count_over_time(up{job="node"}[24h])*15/3600'), " 小時"),
-        f"Ubuntu 服務運行 {len(current['services'])} 個；失敗 {len(current['failed'])} 個",
-        f"Docker 運行 {sum(c['state'] == 'running' for c in current['containers'].values())}/{len(current['containers'])}",
-        f"容器健康檢查失敗 {sum(c.get('health') == 'unhealthy' for c in current['containers'].values())} 個",
-        f"APT 待更新套件 {current.get('pending_updates', '無資料')} 個（依本機快取）",
-        f"其中 security repository 更新 {current.get('security_updates', '無資料')} 個",
-        *ssh_summary(),
-        f"SSH 失敗/無效帳號相關紀錄 {count(SSH, FAILED, '24h')} 筆",
-        f"Ubuntu Error/Fatal 相關紀錄 {count(JOURNAL, ERROR, '24h')} 筆",
-        f"Docker Error/Fatal 相關紀錄 {count(DOCKER, ERROR, '24h')} 筆",
-        f"CrowdSec 告警 {len(current['crowdsec']) if current['crowdsec'] is not None else '無資料'} 筆",
-        f"稽核安全設定異動紀錄 {count('{source="audit"}', 'evshary_(identity|ssh|privilege|persistence)', '24h')} 筆",
-        f"auditd {'運行中' if current['auditd'] else '尚未啟用'}",
-        "CPU 平均使用率 " + fmt(prom('100*(1-sum(rate(node_cpu_seconds_total{mode="idle"}[24h]))/sum(rate(node_cpu_seconds_total[24h])))'), "%"),
-        "RAM 目前使用率 " + fmt(prom('100*(1-node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)'), "%"),
-        "根磁碟使用率 " + fmt(prom('100*(1-node_filesystem_avail_bytes{mountpoint="/"}/node_filesystem_size_bytes{mountpoint="/"})'), "%"),
-    ]
+    running = sum(c["state"] == "running" for c in current["containers"].values())
+    unhealthy = sum(c.get("health") == "unhealthy" for c in current["containers"].values())
+    failed = len(current["failed"])
+    ssh = ssh_summary()
+    ssh_failed = count(SSH, FAILED, "24h")
+    crowdsec = len(current["crowdsec"]) if current["crowdsec"] is not None else None
+    audit = count('{source="audit"}', 'evshary_(identity|ssh|privilege|persistence)', "24h")
+    journal_errors = count(JOURNAL, ERROR, "24h", "service")
+    docker_errors = count(DOCKER, ERROR, "24h", "service")
+    http_pipeline = " |~ " + json.dumps(r'"http_status"\s*:\s*5[0-9]{2}\b')
+    http_errors = loki(f'sum by(service)(count_over_time({DOCKER}{http_pipeline} [24h]))')
+    log_counts = loki(f"sum by(service)(count_over_time({DOCKER}[24h]))")
+    error_lines, error_facts = error_section([
+        ("Ubuntu 錯誤相關日誌", "journal", journal_errors, " |~ " + json.dumps(ERROR)),
+        ("Docker 錯誤相關日誌", "docker", docker_errors, " |~ " + json.dumps(ERROR)),
+        ("HTTP 5xx 回應", "docker", http_errors, http_pipeline),
+    ], current)
+    coverage = number(prom('count_over_time(up{job="node"}[24h])*15/3600'))
+    cpu = number(prom('100*(1-sum(rate(node_cpu_seconds_total{mode="idle"}[24h]))/sum(rate(node_cpu_seconds_total[24h])))'))
+    ram = number(prom('100*(1-node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)'))
+    disk = number(prom('100*(1-node_filesystem_avail_bytes{mountpoint="/"}/node_filesystem_size_bytes{mountpoint="/"})'))
+    temperature = number(prom('max(max_over_time(node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}[24h]))'))
+    energy = {}
+    power = {}
     for domain in ["package", "psys"]:
-        # RAPL package and platform domains overlap; report separately.
         metric = f'node_rapl_{domain}_joules_total{{path!~".*mmio.*"}}'
-        expr = f'sum(increase({metric}[24h])) / 3600000'
-        energy = prom(expr)
-        lines.append(f"RAPL {domain} 24h 能源 " + fmt(energy, " kWh", 4))
-        lines.append(f"RAPL {domain} 目前平均功率 " + fmt(prom(f"sum(rate({metric}[5m]))"), " W"))
-    http_errors = loki('sum(count_over_time(' + DOCKER + ' | json | http_status >= 500 | __error__="" [24h]))')
-    lines.append(f"HTTP 5xx 回應 {int(number(http_errors) or 0)} 筆（已解析 access log）")
+        energy[domain] = number(prom(f'sum(increase({metric}[24h])) / 3600000'))
+        power[domain] = number(prom(f"sum(rate({metric}[5m]))"))
+    groups = service_summary(current, log_counts, docker_errors)
+    recent_alerts = alert_summary()
+    routines = routine_summary(current)
+
+    def value(n, suffix="", precision=1):
+        return f"{n:.{precision}f}{suffix}" if n is not None else "無資料"
+
+    lines = [
+        "🛡️ 安全與系統",
+        f"• CrowdSec {crowdsec if crowdsec is not None else '無資料'} 則 · auditd {'運行中' if current['auditd'] else '未啟用'}",
+        "• " + ssh[0],
+        *ssh[1:],
+        f"• SSH 失敗相關 {ssh_failed} 筆 · 稽核事件 {audit} 筆",
+        f"• 待更新套件 {current.get('pending_updates', '無資料')} 個（security {current.get('security_updates', '無資料')} 個）",
+        "",
+        "🧩 服務狀態",
+        f"• systemd 運行 {len(current['services'])} 個 · 失敗 {failed} 個",
+        f"• Docker 運行 {running}/{len(current['containers'])} · 不健康 {unhealthy} 個",
+        *groups,
+        "",
+        "🔎 錯誤詳情",
+        *error_lines,
+        "",
+        "⚡ 資源與功耗",
+        f"• CPU 平均 {value(cpu, '%')} · 最高溫 {value(temperature, '°C')}",
+        f"• RAM {value(ram, '%')} · 根磁碟 {value(disk, '%')}",
+        f"• 平台 RAPL {value(energy['psys'], ' kWh', 4)} · 近 5 分鐘 {value(power['psys'], ' W')}",
+        f"• CPU Package {value(energy['package'], ' kWh', 4)} · 近 5 分鐘 {value(power['package'], ' W')}",
+    ]
     battery = prom('node_power_supply_capacity{power_supply=~"BAT.*"}')
     if battery:
-        lines.append("電池電量 " + fmt(battery, "%"))
-        mains = prom('node_power_supply_online{power_supply="ACAD"}')
-        if mains:
-            lines.append("外接電源 " + ("已連接" if number(mains) else "未連接"))
-    lines.append("CPU 最高溫度 " + fmt(prom('max(max_over_time(node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}[24h]))'), " °C"))
-    top = prom('topk(5, avg_over_time(monitor_container_cpu_percent{name!~"evshary-monitor-.*"}[24h]))')
+        mains = number(prom('node_power_supply_online{power_supply="ACAD"}'))
+        lines.append(f"• 電池 {fmt(battery, '%')} · 外接電源 {'已連接' if mains else '未連接' if mains is not None else '無資料'}")
+    top = prom('avg_over_time(monitor_container_cpu_percent{name!~"evshary-monitor-.*"}[24h])')
+    current_names = current["containers"]
+    top = sorted([item for item in top if item["metric"].get("name") in current_names
+                  and current_names[item["metric"]["name"]]["state"] == "running"],
+                 key=lambda row: float(row["value"][1]), reverse=True)[:3]
     if top:
-        lines.append("CPU 使用最高的容器：")
-        lines += [f"  {item['metric'].get('name', '?')}: {float(item['value'][1]):.1f}% (核心)" for item in top]
-    top_errors = count(DOCKER, ERROR, "24h", "service")
-    log_counts = loki(f"sum by(service)(count_over_time({DOCKER}[24h]))")
-    lines.extend(alert_summary())
-    lines.append("定期 systemd 服務（最近 24 小時）：")
-    lines.extend(routine_summary(current))
-    lines.append("服務分組（最近 24 小時）：")
-    lines.extend(service_summary(current, log_counts, top_errors))
-    for item in sorted(top_errors, key=lambda x: float(x["value"][1]), reverse=True)[:5]:
-        lines.append(f"  {item['metric'].get('service', '?')} 錯誤相關紀錄 {int(float(item['value'][1]))} 筆")
-    lines.append("數值僅涵蓋已收集的監控時間；RAPL 區域可能重疊。")
-    return lines
+        lines.append("• 目前運行容器 CPU 用量最高")
+        lines.extend(f"  {item['metric']['name']} {float(item['value'][1]):.1f}%（單核心）" for item in top)
+    lines.extend(["", "🔔 異常與定期活動", *recent_alerts, *routines, "",
+                  f"🗓️ 主機監控涵蓋 {value(coverage, ' 小時')}／24 小時；RAPL 計量範圍可能重疊。"])
+    totals = {
+        "systemd_failed": failed, "containers_running": running, "containers_unhealthy": unhealthy,
+        "crowdsec_alerts": crowdsec, "ssh_summary": ssh[0], "ssh_failed_records": ssh_failed,
+        "auditd_active": current["auditd"], "audit_records": audit,
+        "journal_error_matches": int(number(journal_errors) or 0),
+        "docker_error_matches": int(number(docker_errors) or 0),
+        "http_5xx": int(number(http_errors) or 0),
+        "http_5xx_test": sum(int(float(item["value"][1])) for item in http_errors
+                             if is_test_service(item["metric"].get("service", ""))),
+        "cpu_percent_avg": cpu, "ram_percent": ram, "disk_percent": disk,
+        "max_cpu_temperature": temperature, "platform_kwh": energy["psys"],
+        "platform_recent_watts": power["psys"], "coverage_hours": coverage,
+        "groups": groups, "error_samples": error_facts,
+        "alerts": [redact(line, 160) for line in recent_alerts[:7]],
+    }
+    fallback = [
+        f"服務運行 {running} 個，systemd 失敗 {failed} 個、容器不健康 {unhealthy} 個。",
+        f"CrowdSec 告警 {crowdsec if crowdsec is not None else '無資料'} 則；SSH 失敗相關 {ssh_failed} 筆、HTTP 5xx {totals['http_5xx']} 筆。",
+        f"CPU 平均 {value(cpu, '%')}，平台近 5 分鐘平均功率 {value(power['psys'], ' W')}。詳情見下方。",
+    ]
+    return {"lines": lines, "facts": totals, "fallback": fallback}
+
+
+def ai_summary_enabled():
+    return os.getenv("AI_SUMMARY_ENABLED", "true").lower() in {"true", "1", "yes"}
+
+
+def write_json(path, data):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False))
+    temp.replace(path)
+
+
+def prepare_report(current, now):
+    draft = daily(current)
+    job_id = now.strftime("%Y%m%d-%H%M%S-%f")
+    draft.update({"id": job_id, "date": str(now.date()), "created": time.time(),
+                  "title": f"📋 伺服器每日報告｜{now:%Y-%m-%d %H:%M}"})
+    if ai_summary_enabled():
+        AI_DIR.mkdir(exist_ok=True)
+        write_json(AI_DIR / f"request-{job_id}.json",
+                   {"facts": draft["facts"], "expires": time.time() + 180})
+    return draft
+
+
+def finish_report(draft):
+    result_path = AI_DIR / f"result-{draft['id']}.json"
+    if ai_summary_enabled() and not result_path.exists() and time.time() - draft["created"] < 180:
+        return None
+    summary = draft["fallback"]
+    heading = "📌 摘要（規則）"
+    if result_path.exists():
+        try:
+            candidate = json.loads(result_path.read_text()).get("summary", [])
+            if candidate:
+                summary = [redact(line, 160) for line in candidate[:4]]
+                heading = "✨ AI 摘要"
+        except (ValueError, OSError, TypeError):
+            pass
+    for path in (AI_DIR / f"request-{draft['id']}.json", result_path):
+        path.unlink(missing_ok=True)
+    return [heading, *("• " + line for line in summary), "", *draft["lines"]]
 
 
 def main():
@@ -406,6 +601,14 @@ def main():
         if not sent:
             raise SystemExit("Telegram credentials are missing")
         print("Telegram notification delivered")
+        return
+    if "--preview" in sys.argv:
+        draft = prepare_report(inventory(), dt.datetime.now(TZ))
+        while (lines := finish_report(draft)) is None:
+            time.sleep(3)
+        path = OUT / "preview-daily.txt"
+        path.write_text(draft["title"] + "\n" + "\n".join(lines) + "\n")
+        print(f"Report preview saved to {path}")
         return
     state = state_load()
     while True:
@@ -426,11 +629,16 @@ def main():
             if alerts:
                 publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state)
             state["inventory"] = current
-            if "--report-now" in sys.argv or (
+            if not state.get("daily_draft") and ("--report-now" in sys.argv or (
                 now.hour >= int(os.getenv("REPORT_HOUR", "9")) and state.get("report_date") != str(now.date())
-            ):
-                publish("daily", f"伺服器每日報告 {now:%Y-%m-%d %H:%M}", daily(current), state)
-                state["report_date"] = str(now.date())
+            )):
+                state["daily_draft"] = prepare_report(current, now)
+                state_save(state)
+            if draft := state.get("daily_draft"):
+                if (lines := finish_report(draft)) is not None:
+                    publish("daily", draft["title"], lines, state)
+                    state["report_date"] = draft["date"]
+                    state.pop("daily_draft")
             state["health_error"] = ""
             state_save(state)
         except Exception as exc:
@@ -443,9 +651,9 @@ def main():
         for path in OUT.glob("*.txt"):
             if path.name not in state.get("pending", []) and time.time() - path.stat().st_mtime > 30 * 86400:
                 path.unlink()
-        if "--report-now" in sys.argv:
+        if "--report-now" in sys.argv and not state.get("daily_draft"):
             return
-        time.sleep(60)
+        time.sleep(5 if "--report-now" in sys.argv else 60)
 
 
 if __name__ == "__main__":
