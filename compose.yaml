@@ -150,7 +150,7 @@ services:
       TELEGRAM_ALERTS_ENABLED: "${TELEGRAM_ALERTS_ENABLED:-true}"
       TRUSTED_SSH_IPS: "${TRUSTED_SSH_IPS:-}"
       TRUSTED_SSH_USERS: "${TRUSTED_SSH_USERS:-}"
-      ROUTINE_SYSTEMD_SERVICES: "${ROUTINE_SYSTEMD_SERVICES-user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service}"
+      ROUTINE_SYSTEMD_SERVICES: "${ROUTINE_SYSTEMD_SERVICES-user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service}"
       POWER_ALERT_WATTS: "${POWER_ALERT_WATTS:-}"
     volumes:
       - ./scripts/reporter.py:/app/reporter.py:ro

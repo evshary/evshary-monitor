@@ -75,7 +75,9 @@ AI 僅接收結構化統計與錯誤分類，實際日誌範例保留於報告�
 以偵測整台主機關機或失聯。
 
 定期 systemd 服務的正常啟停會彙整至每日報告，可透過
-`ROUTINE_SYSTEMD_SERVICES` 設定完整 unit 名稱（使用者服務加上 `user:`）。
+`ROUTINE_SYSTEMD_SERVICES` 設定完整 unit 名稱（使用者服務加上 `user:`），
+預設包含 PackageKit。新聞下載的一次性 `news-fetch` 容器之正常建立與移除
+亦列入每日報告，非零退出、OOM、重啟及異常狀態維持即時告警。
 
 ## auditd
 

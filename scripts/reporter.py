@@ -147,7 +147,7 @@ def inventory():
 def routine_services():
     return {name.strip() for name in os.getenv(
         "ROUTINE_SYSTEMD_SERVICES",
-        "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service",
+        "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service",
     ).split(",") if name.strip()}
 
 
@@ -157,9 +157,19 @@ def routine_summary(current):
         unit = re.escape(service.removeprefix("user:"))
         starts = count(JOURNAL, r"Started " + unit, "24h")
         failures = count(JOURNAL, r"(Failed to start " + unit + "|" + unit + r": Failed with result)", "24h")
+        stops = count(JOURNAL, unit + r": Deactivated successfully", "24h")
         state = "失敗" if service in current["failed"] else "正常"
-        lines.append(f"  {service.removeprefix('user:')}：啟動 {starts} 次，失敗紀錄 {failures} 筆，目前 {state}")
+        lines.append(f"  {service.removeprefix('user:')}：啟動 {starts} 次，正常停止 {stops} 次，失敗紀錄 {failures} 筆，目前 {state}")
+    events = Counter(event["action"] for event in current.get("news_events", []))
+    lines.append(f"  新聞下載容器：建立 {events['create']} 次，移除 {events['destroy']} 次")
     return lines
+
+
+def routine_news_container(container):
+    return (container.get("news_worker") and not container["ports"]
+            and container["state"] in {"created", "running", "exited"}
+            and container.get("exit_code", 0) == 0 and container.get("restarts", 0) == 0
+            and container.get("health") != "unhealthy")
 
 
 def check_inventory(current, previous):
@@ -176,17 +186,25 @@ def check_inventory(current, previous):
             alerts.append("停止 systemd 服務：" + ", ".join(sorted(removed)))
         for name, container in current["containers"].items():
             old = previous["containers"].get(name)
-            if old is None:
+            routine = routine_news_container(container)
+            routine_transition = old is not None and routine_news_container(old) and routine
+            if old is None and not routine:
                 alerts.append(f"新增容器 {name} ({container['state']})")
-            elif old["state"] != container["state"] or old["ports"] != container["ports"]:
+            elif old and not routine_transition and (old["state"] != container["state"] or old["ports"] != container["ports"]):
                 alerts.append(f"容器狀態或 Port 異動 {name} ({container['state']})")
             if old and old.get("started") and container.get("started") != old["started"] and container["state"] == "running":
-                alerts.append(f"容器重新啟動 {name}")
+                if not (routine_transition and old["state"] == "created"):
+                    alerts.append(f"容器重新啟動 {name}")
             if container.get("health") == "unhealthy" and (not old or old.get("health") != "unhealthy"):
                 alerts.append(f"容器健康檢查失敗 {name}")
         for name in previous["containers"].keys() - current["containers"].keys():
-            if not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
+            if not routine_news_container(previous["containers"][name]) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
                 alerts.append(f"容器移除 {name}")
+        seen = {event["key"] for event in previous.get("news_events", [])}
+        for event in current.get("news_events", []):
+            if event["key"] not in seen and (event["action"] in {"oom", "restart"}
+                    or event["action"] == "die" and event["exit_code"] != "0"):
+                alerts.append(f"新聞下載容器異常 {event['name']} ({event['action']}, exit={event['exit_code']})")
         for name in current["hashes"].keys() | previous["hashes"].keys():
             if current.get("inventory_schema", 1) != previous.get("inventory_schema", 1) and name not in previous["hashes"]:
                 continue
@@ -278,6 +296,12 @@ def recent_log_alerts(state):
     if failures >= 10 and not state.get("ssh_burst"):
         alerts.append(f"SSH 5 分鐘內登入失敗 {failures} 次")
     state["ssh_burst"] = failures >= 10
+    routine_failures = new_log_events(state, "routine_worker_failure", JOURNAL,
+                                      r"(packagekit|evshary-news-summarize|evshary-news-refresh)\.service: Failed with result")
+    for _, line in routine_failures:
+        match = re.search(r"(packagekit|evshary-news-summarize|evshary-news-refresh)\.service: Failed with result", line)
+        if match:
+            alerts.append(f"systemd 服務失敗 {match[1]}.service")
     audit_events = new_log_events(state, "audit_event", '{source="audit"}',
                                   r'evshary_(identity|ssh|privilege|persistence)')
     audit_keys = Counter()

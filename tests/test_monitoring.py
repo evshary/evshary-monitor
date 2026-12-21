@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import docker_reader
+import collect_host
 import reporter
 import summarize_report
 
@@ -50,6 +51,53 @@ class MonitoringRegressionTests(unittest.TestCase):
         with patch.dict("os.environ", {"ROUTINE_SYSTEMD_SERVICES": unit}):
             self.assertEqual(reporter.check_inventory({**base, "services": [unit]}, base), [])
             self.assertTrue(reporter.check_inventory({**base, "failed": [unit]}, base))
+
+    def test_news_worker_normal_lifecycle_and_failure(self):
+        base = {"ports": [], "services": [], "failed": [], "containers": {}, "hashes": {}, "news_events": []}
+        name = "evshary-news-fetch-" + "a" * 32
+        worker = {"news_worker": True, "state": "created", "ports": "", "health": "none", "exit_code": 0, "restarts": 0, "started": "0001-01-01T00:00:00Z"}
+        created = {**base, "containers": {name: worker}}
+        running = {**base, "containers": {name: {**worker, "state": "running", "started": "2026-12-21T03:00:00Z"}}}
+        self.assertEqual(reporter.check_inventory(created, base), [])
+        self.assertEqual(reporter.check_inventory(running, created), [])
+        self.assertEqual(reporter.check_inventory(base, running), [])
+        restarted = {**base, "containers": {name: {**running["containers"][name], "started": "2026-12-21T03:01:00Z", "restarts": 1}}}
+        self.assertTrue(reporter.check_inventory(restarted, running))
+        for change in ({"news_worker": False}, {"ports": "0.0.0.0:3000->3000/tcp"}, {"state": "exited", "exit_code": 1}):
+            self.assertTrue(reporter.check_inventory({**base, "containers": {name: {**worker, **change}}}, base))
+        event = {"key": "die", "name": name, "action": "die", "exit_code": "1"}
+        failure = {**base, "news_events": [event]}
+        self.assertTrue(reporter.check_inventory(failure, base))
+        self.assertEqual(reporter.check_inventory(failure, failure), [])
+        normal = {**base, "news_events": [{**event, "exit_code": "0"}]}
+        self.assertEqual(reporter.check_inventory(normal, base), [])
+
+    def test_news_worker_requires_compose_identity(self):
+        labels = {"com.docker.compose.project": "evshary-services",
+                  "com.docker.compose.service": "news-fetch", "com.docker.compose.oneoff": "True"}
+        name = "evshary-news-fetch-" + "a" * 32
+        self.assertTrue(collect_host.news_worker(name, labels))
+        self.assertFalse(collect_host.news_worker(name, {}))
+        self.assertFalse(collect_host.news_worker("evshary-services-news-1", labels))
+
+    def test_news_events_record_short_lived_workers_and_deduplicate(self):
+        now = 100_000 * 10**9
+        name = "evshary-news-fetch-" + "a" * 32
+        labels = {"name": name, "com.docker.compose.project": "evshary-services",
+                  "com.docker.compose.service": "news-fetch", "com.docker.compose.oneoff": "True"}
+        records = [json.dumps({"Actor": {"ID": "abc", "Attributes": {**labels, "exitCode": "0"}},
+                               "Action": action, "timeNano": now - (3 - index) * 10**9})
+                   for index, action in enumerate(("create", "die", "destroy"))]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "host.json"
+            with patch.object(collect_host, "OUTPUT", output), patch.object(collect_host.time, "time_ns", return_value=now), patch.object(collect_host, "run", return_value="\n".join(records)):
+                events = collect_host.news_events()
+                self.assertEqual([event["action"] for event in events], ["create", "die", "destroy"])
+                output.write_text(json.dumps({"news_events": events}))
+                self.assertEqual(collect_host.news_events(), events)
+        with patch.object(reporter, "count", return_value=0):
+            summary = reporter.routine_summary({"failed": [], "news_events": events})
+        self.assertIn("  新聞下載容器：建立 1 次，移除 1 次", summary)
 
     def test_log_cursor_survives_repeated_queries(self):
         state = {}

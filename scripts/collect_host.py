@@ -58,6 +58,41 @@ def collect_host_metrics():
     temp.replace(target)
 
 
+def news_worker(name, labels):
+    return (re.fullmatch(r"evshary-news-fetch-[a-f0-9]{32}", name) is not None
+            and labels.get("com.docker.compose.project") == "evshary-services"
+            and labels.get("com.docker.compose.service") == "news-fetch"
+            and labels.get("com.docker.compose.oneoff", "").lower() == "true")
+
+
+def news_events():
+    now = time.time_ns()
+    cutoff = now - 86400 * 10**9
+    try:
+        previous = json.loads(OUTPUT.read_text())
+    except (OSError, ValueError):
+        previous = {}
+    events = {event["key"]: event for event in previous.get("news_events", []) if event["time"] >= cutoff}
+    since = max(cutoff // 10**9, min(now // 10**9 - 300, int(previous.get("time", now // 10**9)) - 120))
+    output = run("docker", "events", "--since", str(since),
+                 "--until", str(now // 10**9), "--filter", "type=container",
+                 "--filter", "label=com.docker.compose.project=evshary-services",
+                 "--filter", "label=com.docker.compose.service=news-fetch",
+                 "--format", "{{json .}}")
+    for line in output.splitlines():
+        record = json.loads(line)
+        actor = record["Actor"]
+        labels = actor["Attributes"]
+        name = labels.get("name", "")
+        action = record["Action"]
+        if news_worker(name, labels) and action in {"create", "start", "die", "destroy", "oom", "restart"}:
+            timestamp = record["timeNano"]
+            key = f"{actor['ID']}:{action}:{timestamp}"
+            events[key] = {"key": key, "time": timestamp, "name": name,
+                           "action": action, "exit_code": labels.get("exitCode")}
+    return sorted(events.values(), key=lambda event: event["time"])
+
+
 def collect():
     ports = sorted({line.split()[3] for line in run("ss", "-H", "-lnt").splitlines()})
     services = sorted(line.split()[0] for line in run(
@@ -80,12 +115,13 @@ def collect():
         monitor_project = "com.docker.compose.project=evshary-monitor" in item.get("Labels", "").split(",")
         if not monitor_project and not item["Names"].startswith("evshary-monitor-"):
             container_ids[item["ID"]] = item["Names"]
+            labels = dict(part.split("=", 1) for part in item.get("Labels", "").split(",") if "=" in part)
             containers[item["Names"]] = {"state": item["State"], "status": item["Status"],
-                                         "ports": item["Ports"]}
+                                         "ports": item["Ports"], "news_worker": news_worker(item["Names"], labels)}
     if container_ids:
         inspect = subprocess.run(
             ["docker", "inspect", "--format",
-             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}}',
+             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}} {{.HostConfig.AutoRemove}} {{.State.ExitCode}}',
              *container_ids],
             text=True, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if inspect.returncode and "No such" not in inspect.stderr:
@@ -94,10 +130,12 @@ def collect():
             raise RuntimeError("Docker inspect template failed")
         checked = {}
         for line in inspect.stdout.splitlines():
-            container_id, name, started, restarts, health = line.split()
+            container_id, name, started, restarts, health, auto_remove, exit_code = line.split()
             container = containers.get(container_ids.get(container_id))
             if container is not None:
-                container.update(started=json.loads(started), restarts=int(restarts), health=health)
+                container.update(started=json.loads(started), restarts=int(restarts), health=health,
+                                 exit_code=int(exit_code))
+                container["news_worker"] = container["news_worker"] and auto_remove == "true"
                 checked[json.loads(name).lstrip("/")] = container
         containers = checked
     hashes = {}
@@ -130,7 +168,7 @@ def collect():
     except subprocess.SubprocessError:
         pending_updates = security_updates = None
     result = {"inventory_schema": 2, "time": time.time(), "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
-              "failed": failed, "containers": containers, "hashes": hashes,
+              "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:
         alerts = run("docker", "exec", "evshary-monitor-crowdsec-1", "cscli",
