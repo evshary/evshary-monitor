@@ -147,7 +147,7 @@ def inventory():
 def routine_services():
     return {name.strip() for name in os.getenv(
         "ROUTINE_SYSTEMD_SERVICES",
-        "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service",
+        "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service,user:evshary-services-backup.service",
     ).split(",") if name.strip()}
 
 
@@ -155,21 +155,78 @@ def routine_summary(current):
     lines = []
     for service in sorted(routine_services()):
         unit = re.escape(service.removeprefix("user:"))
-        starts = count(JOURNAL, r"Started " + unit, "24h")
         failures = count(JOURNAL, r"(Failed to start " + unit + "|" + unit + r": Failed with result)", "24h")
-        stops = count(JOURNAL, unit + r": Deactivated successfully", "24h")
         state = "失敗" if service in current["failed"] else "正常"
-        lines.append(f"  {service.removeprefix('user:')}：啟動 {starts} 次，正常停止 {stops} 次，失敗紀錄 {failures} 筆，目前 {state}")
+        if service == "user:evshary-services-backup.service":
+            completed = count(JOURNAL, r"Finished " + unit, "24h")
+            lines.append(f"  evshary-services 備份：完成 {completed} 次，失敗紀錄 {failures} 筆，目前 {state}")
+        else:
+            starts = count(JOURNAL, r"Started " + unit, "24h")
+            stops = count(JOURNAL, unit + r": Deactivated successfully", "24h")
+            lines.append(f"  {service.removeprefix('user:')}：啟動 {starts} 次，正常停止 {stops} 次，失敗紀錄 {failures} 筆，目前 {state}")
     events = Counter(event["action"] for event in current.get("news_events", []))
     lines.append(f"  新聞下載容器：建立 {events['create']} 次，移除 {events['destroy']} 次")
+    backup = Counter(run["status"] for run in current.get("backup_runs", []))
+    lines.append(f"  課輔備份：完成 {backup['success']} 次，失敗 {backup['failed']} 次，進行中 {backup['running']} 次")
     return lines
 
 
-def routine_news_container(container):
-    return (container.get("news_worker") and not container["ports"]
+BACKUP_MAX_SECONDS = 900
+BACKUP_SERVICES = {"tutoring-web-1": "web", "tutoring-worker-1": "worker", "tutoring-storage-1": "storage"}
+
+
+def routine_transient_container(container):
+    return ((container.get("news_worker") or container.get("backup_stream")) and not container["ports"]
             and container["state"] in {"created", "running", "exited"}
             and container.get("exit_code", 0) == 0 and container.get("restarts", 0) == 0
-            and container.get("health") != "unhealthy")
+            and container.get("health") != "unhealthy" and not container.get("oom"))
+
+
+def docker_time(value):
+    try:
+        return dt.datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
+def backup_transition(name, old, container, current):
+    service = BACKUP_SERVICES.get(name)
+    if (not service or old is None or not old.get("id") or old["id"] != container.get("id")
+            or container.get("oom") or container.get("exit_code") != 0
+            or old.get("restarts") != container.get("restarts") or container.get("health") == "unhealthy"):
+        return False
+    now = current.get("time", time.time())
+    finished = docker_time(container.get("finished"))
+    started = docker_time(container.get("started"))
+    for run in current.get("backup_runs", []):
+        if run.get("containers", {}).get(service) != container["id"] or run.get("status") not in {"running", "success"}:
+            continue
+        begin = run["start"]
+        end = run.get("end", now)
+        if not begin <= finished <= end <= begin + BACKUP_MAX_SECONDS:
+            continue
+        if container["state"] == "exited" and old["state"] == "running" and run["status"] == "running":
+            return True
+        if (container["state"] == "running" and old["state"] in {"running", "exited"}
+                and old.get("started") != container.get("started") and finished <= started <= end
+                and (old["state"] != "running" or old["ports"] == container["ports"])):
+            return True
+    return False
+
+
+def backup_alerts(current, previous):
+    alerts = []
+    old_runs = {run["id"]: run for run in previous.get("backup_runs", [])}
+    now = current.get("time", time.time())
+    old_time = previous.get("time", 0)
+    for run in current.get("backup_runs", []):
+        old = old_runs.get(run["id"], {})
+        if run["status"] == "failed" and old.get("status") != "failed":
+            alerts.append("課輔備份或服務恢復失敗")
+        if run["status"] == "running" and now - run["start"] > BACKUP_MAX_SECONDS:
+            if old.get("status") != "running" or old_time - run["start"] <= BACKUP_MAX_SECONDS:
+                alerts.append("課輔備份超過 15 分鐘尚未完成")
+    return alerts
 
 
 def check_inventory(current, previous):
@@ -186,19 +243,20 @@ def check_inventory(current, previous):
             alerts.append("停止 systemd 服務：" + ", ".join(sorted(removed)))
         for name, container in current["containers"].items():
             old = previous["containers"].get(name)
-            routine = routine_news_container(container)
-            routine_transition = old is not None and routine_news_container(old) and routine
+            routine = routine_transient_container(container)
+            routine_transition = old is not None and routine_transient_container(old) and routine
+            backup = backup_transition(name, old, container, current)
             if old is None and not routine:
                 alerts.append(f"新增容器 {name} ({container['state']})")
-            elif old and not routine_transition and (old["state"] != container["state"] or old["ports"] != container["ports"]):
+            elif old and not routine_transition and not backup and (old["state"] != container["state"] or old["ports"] != container["ports"]):
                 alerts.append(f"容器狀態或 Port 異動 {name} ({container['state']})")
             if old and old.get("started") and container.get("started") != old["started"] and container["state"] == "running":
-                if not (routine_transition and old["state"] == "created"):
+                if not backup and not (routine_transition and old["state"] == "created"):
                     alerts.append(f"容器重新啟動 {name}")
             if container.get("health") == "unhealthy" and (not old or old.get("health") != "unhealthy"):
                 alerts.append(f"容器健康檢查失敗 {name}")
         for name in previous["containers"].keys() - current["containers"].keys():
-            if not routine_news_container(previous["containers"][name]) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
+            if not routine_transient_container(previous["containers"][name]) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
                 alerts.append(f"容器移除 {name}")
         seen = {event["key"] for event in previous.get("news_events", [])}
         for event in current.get("news_events", []):
@@ -212,6 +270,7 @@ def check_inventory(current, previous):
                 alerts.append(f"重要設定異動 {name}")
         for name in set(current["failed"]) - set(previous["failed"]):
             alerts.append(f"systemd 服務失敗 {name}")
+    alerts.extend(backup_alerts(current, previous or {}))
     return alerts
 
 
@@ -297,11 +356,17 @@ def recent_log_alerts(state):
         alerts.append(f"SSH 5 分鐘內登入失敗 {failures} 次")
     state["ssh_burst"] = failures >= 10
     routine_failures = new_log_events(state, "routine_worker_failure", JOURNAL,
-                                      r"(packagekit|evshary-news-summarize|evshary-news-refresh)\.service: Failed with result")
+                                      r"(packagekit|evshary-news-summarize|evshary-news-refresh|evshary-services-backup)\.service: Failed with result")
     for _, line in routine_failures:
-        match = re.search(r"(packagekit|evshary-news-summarize|evshary-news-refresh)\.service: Failed with result", line)
+        match = re.search(r"(packagekit|evshary-news-summarize|evshary-news-refresh|evshary-services-backup)\.service: Failed with result", line)
         if match:
             alerts.append(f"systemd 服務失敗 {match[1]}.service")
+    # Capture preflight and telemetry failures before a maintenance record can be written.
+    for timestamp, _ in new_log_events(state, "tutoring_backup_failure", '{source="docker",service="tutoring-backup-1"}',
+                                       r"自動備份失敗|備份監控紀錄寫入失敗"):
+        runs = state.get("inventory", {}).get("backup_runs", [])
+        if not any(run.get("status") == "failed" and abs(timestamp / 10**9 - run.get("end", 0)) < 120 for run in runs):
+            alerts.append("課輔自動備份或監控紀錄失敗")
     audit_events = new_log_events(state, "audit_event", '{source="audit"}',
                                   r'evshary_(identity|ssh|privilege|persistence)')
     audit_keys = Counter()

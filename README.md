@@ -78,6 +78,9 @@ AI 僅接收結構化統計與錯誤分類，實際日誌範例保留於報告�
 `ROUTINE_SYSTEMD_SERVICES` 設定完整 unit 名稱（使用者服務加上 `user:`），
 預設包含 PackageKit。新聞下載的一次性 `news-fetch` 容器之正常建立與移除
 亦列入每日報告，非零退出、OOM、重啟及異常狀態維持即時告警。
+課輔網站備份以 `tutoring_website/.runtime/backup-monitor.json` 的實際維護時窗及
+容器 ID 辨識正常停啟，列入每日報告。未授權時窗、備份失敗、超過 15 分鐘未完成，
+以及非零退出、OOM、健康檢查失敗等仍即時告警。
 
 ## AI Token 用量
 

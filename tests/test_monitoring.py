@@ -139,6 +139,42 @@ class MonitoringRegressionTests(unittest.TestCase):
             self.assertEqual(usage["input_tokens"], 10)
             self.assertTrue(usage["complete"])
 
+    def test_backup_restart_only_suppressed_with_exact_successful_window(self):
+        name = "tutoring-web-1"
+        start = 2_000_000_000
+        stamp = lambda value: reporter.dt.datetime.fromtimestamp(value, reporter.dt.timezone.utc).isoformat()
+        container = {"id": "a" * 64, "state": "running", "started": stamp(start - 500), "finished": stamp(start - 600),
+                     "ports": "8000/tcp", "health": "healthy", "exit_code": 0, "oom": False, "restarts": 0}
+        old = {"ports": [], "services": [], "failed": [], "containers": {name: container}, "hashes": {}, "time": start - 10}
+        active = {"id": "backup", "start": start, "status": "running", "containers": {"web": container["id"]}}
+        stopped = {**container, "state": "exited", "finished": stamp(start + 2), "ports": ""}
+        during = {**old, "time": start + 4, "backup_runs": [active], "containers": {name: stopped}}
+        self.assertEqual(reporter.check_inventory(during, old), [])
+        restarted = {**container, "started": stamp(start + 10), "finished": stamp(start + 2)}
+        success = {**active, "end": start + 12, "status": "success"}
+        after = {**old, "time": start + 60, "backup_runs": [success], "containers": {name: restarted}}
+        self.assertEqual(reporter.check_inventory(after, old), [])
+        self.assertEqual(reporter.check_inventory(after, during), [])
+        self.assertTrue(reporter.check_inventory({**after, "backup_runs": []}, old))
+        for change in ({"id": "b" * 64}, {"started": stamp(start + 50)}, {"restarts": 1}, {"oom": True}, {"health": "unhealthy"}):
+            self.assertTrue(reporter.check_inventory({**after, "containers": {name: {**restarted, **change}}}, old))
+        failed = {**success, "status": "failed"}
+        self.assertIn("課輔備份或服務恢復失敗", reporter.check_inventory({**after, "backup_runs": [failed]}, during))
+        late = {**during, "time": start + reporter.BACKUP_MAX_SECONDS + 1}
+        self.assertIn("課輔備份超過 15 分鐘尚未完成", reporter.check_inventory(late, during))
+        self.assertNotIn("課輔備份超過 15 分鐘尚未完成", reporter.check_inventory(late, late))
+
+    def test_backup_stream_requires_label_and_does_not_alert_on_success(self):
+        name = "tutoring-backup-stream-" + "a" * 32
+        self.assertTrue(collect_host.backup_stream(name, {"com.evshary.backup.stream": "tutoring"}))
+        self.assertFalse(collect_host.backup_stream(name, {}))
+        base = {"ports": [], "services": [], "failed": [], "containers": {}, "hashes": {}}
+        worker = {"backup_stream": True, "state": "exited", "ports": "", "exit_code": 0, "health": "none"}
+        snapshot = {**base, "containers": {name: worker}}
+        self.assertEqual(reporter.check_inventory(snapshot, base), [])
+        self.assertEqual(reporter.check_inventory(base, snapshot), [])
+        self.assertTrue(reporter.check_inventory({**base, "containers": {name: {**worker, "exit_code": 1}}}, base))
+
     def test_log_cursor_survives_repeated_queries(self):
         state = {}
         now = 2_000_000_000_000

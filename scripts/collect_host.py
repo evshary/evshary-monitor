@@ -65,6 +65,25 @@ def news_worker(name, labels):
             and labels.get("com.docker.compose.oneoff", "").lower() == "true")
 
 
+def backup_stream(name, labels):
+    return (re.fullmatch(r"tutoring-backup-stream-[a-f0-9]{32}", name) is not None
+            and labels.get("com.evshary.backup.stream") == "tutoring")
+
+
+def backup_runs():
+    path = ROOT.parent / "tutoring_website/.runtime/backup-monitor.json"
+    try:
+        records = json.loads(path.read_text())["runs"]
+        return [record for record in records if record["start"] >= time.time() - 86400
+                and isinstance(record.get("id"), str) and record.get("status") in {"running", "success", "failed"}
+                and isinstance(record.get("containers"), dict)]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError):
+        # An unreadable maintenance record cannot justify suppressing alerts.
+        return []
+
+
 def news_events():
     now = time.time_ns()
     cutoff = now - 86400 * 10**9
@@ -117,11 +136,12 @@ def collect():
             container_ids[item["ID"]] = item["Names"]
             labels = dict(part.split("=", 1) for part in item.get("Labels", "").split(",") if "=" in part)
             containers[item["Names"]] = {"state": item["State"], "status": item["Status"],
-                                         "ports": item["Ports"], "news_worker": news_worker(item["Names"], labels)}
+                                         "ports": item["Ports"], "news_worker": news_worker(item["Names"], labels),
+                                         "backup_stream": backup_stream(item["Names"], labels)}
     if container_ids:
         inspect = subprocess.run(
             ["docker", "inspect", "--format",
-             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}} {{.HostConfig.AutoRemove}} {{.State.ExitCode}}',
+             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}} {{.HostConfig.AutoRemove}} {{.State.ExitCode}} {{json .State.FinishedAt}} {{.State.OOMKilled}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.NetworkMode}}',
              *container_ids],
             text=True, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if inspect.returncode and "No such" not in inspect.stderr:
@@ -130,12 +150,14 @@ def collect():
             raise RuntimeError("Docker inspect template failed")
         checked = {}
         for line in inspect.stdout.splitlines():
-            container_id, name, started, restarts, health, auto_remove, exit_code = line.split()
+            container_id, name, started, restarts, health, auto_remove, exit_code, finished, oom, log_driver, network = line.split()
             container = containers.get(container_ids.get(container_id))
             if container is not None:
-                container.update(started=json.loads(started), restarts=int(restarts), health=health,
-                                 exit_code=int(exit_code))
+                container.update(id=container_id, started=json.loads(started), finished=json.loads(finished),
+                                 restarts=int(restarts), health=health, exit_code=int(exit_code), oom=oom == "true")
                 container["news_worker"] = container["news_worker"] and auto_remove == "true"
+                container["backup_stream"] = (container["backup_stream"] and auto_remove == "true"
+                                              and log_driver == "none" and network == "none")
                 checked[json.loads(name).lstrip("/")] = container
         containers = checked
     hashes = {}
@@ -168,7 +190,7 @@ def collect():
     except subprocess.SubprocessError:
         pending_updates = security_updates = None
     result = {"inventory_schema": 2, "time": time.time(), "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
-              "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(),
+              "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": backup_runs(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:
         alerts = run("docker", "exec", "evshary-monitor-crowdsec-1", "cscli",

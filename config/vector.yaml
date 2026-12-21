@@ -15,6 +15,7 @@ sources:
       - evshary-monitor-prometheus
       - evshary-monitor-node-exporter
       - evshary-monitor-grafana
+      - tutoring-backup-stream-
   docker_replay:
     type: file
     include: ["/docker-reader/replay/*.jsonl"]
