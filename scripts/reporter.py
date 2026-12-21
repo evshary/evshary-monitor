@@ -343,6 +343,7 @@ def metric_alerts(state):
         "根磁碟指標缺失": 'absent(node_filesystem_size_bytes{mountpoint="/"})',
         "Vector 日誌遺失": 'sum(increase(vector_component_discarded_events_total[5m])) > 0',
         "容器資源資料過期": 'time() - node_textfile_mtime_seconds{file=~".*containers.prom"} > 180',
+        "AI 用量採集資料過期": 'absent(node_textfile_mtime_seconds{file=~".*ai_usage.prom"}) or time() - node_textfile_mtime_seconds{file=~".*ai_usage.prom"} > 900',
         "CPU 溫度超過 90°C": 'max(node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}) > 90',
     }
     power_limit = os.getenv("POWER_ALERT_WATTS", "")
@@ -355,6 +356,22 @@ def metric_alerts(state):
             active.append(label)
             if label not in state.get("metric_active", []):
                 alerts.append(label)
+    ratio = float(os.getenv("AI_TOKEN_SPIKE_RATIO", "3"))
+    minimum = float(os.getenv("AI_TOKEN_SPIKE_MIN", "100000"))
+    service_checks = {"AI 用量採集失敗": "monitor_ai_usage_source_up == 0"}
+    if ratio > 0:
+        service_checks["AI Token 用量突增"] = (
+            f'monitor_ai_tokens{{period="24h",kind="total_tokens"}} > {minimum} '
+            f'and on(service) (monitor_ai_tokens{{period="24h",kind="total_tokens"}} > on(service) '
+            f'({ratio} * monitor_ai_baseline_daily_tokens)) '
+            'and on(service) (monitor_ai_baseline_ready == 1) and on(service) (monitor_ai_usage_source_up == 1)')
+    for label, expression in service_checks.items():
+        for item in prom(expression):
+            service = item["metric"].get("service", "unknown")
+            description = f"{label}：{service}"
+            active.append(description)
+            if description not in state.get("metric_active", []):
+                alerts.append(description)
     state["metric_active"] = active
     return alerts
 
@@ -544,6 +561,38 @@ def error_section(categories, current):
     return lines, facts
 
 
+def ai_usage_summary():
+    path = Path("/inventory/ai_usage.json")
+    try:
+        report = json.loads(path.read_text())
+        if time.time() - report["time"] > 900:
+            raise ValueError("AI usage inventory stale")
+    except (OSError, ValueError, KeyError):
+        return ["AI 用量資料暫時無法取得"], {}
+    lines, facts = [], {}
+    for service, data in sorted(report["services"].items()):
+        usage = data["periods"]["24h"]
+        tokens = usage["tokens"]
+        if not data["up"]:
+            status = "資料來源異常，以下為已取得紀錄"
+        elif not usage["operations"]:
+            status = "無用量紀錄"
+        elif usage["measured"] != usage["operations"] or usage["partial"]:
+            status = "部分用量未知"
+        else:
+            status = "已記錄"
+        def fmt_token(key):
+            value = tokens.get(key)
+            return f"{value:,}" if value is not None else "未知"
+        unit = "OCR 嘗試" if service.startswith("tutoring-") else "AI 呼叫"
+        lines.append(f"• {service}｜{unit} {usage['operations']} 次，失敗 {usage['failed']} 次（{status}）")
+        lines.append(f"  Input {fmt_token('input_tokens')} · Cached {fmt_token('cached_input_tokens')} · Output {fmt_token('output_tokens')} · 合計 {fmt_token('total_tokens')}")
+        if tokens.get("reasoning_output_tokens") is not None:
+            lines.append(f"  已知 Reasoning Output {fmt_token('reasoning_output_tokens')}")
+        facts[service] = {"up": data["up"], **usage}
+    return lines, facts
+
+
 def daily(current):
     running = sum(c["state"] == "running" for c in current["containers"].values())
     unhealthy = sum(c.get("health") == "unhealthy" for c in current["containers"].values())
@@ -576,6 +625,7 @@ def daily(current):
     groups = service_summary(current, log_counts, docker_errors)
     recent_alerts = alert_summary()
     routines = routine_summary(current)
+    ai_lines, ai_facts = ai_usage_summary()
 
     def value(n, suffix="", precision=1):
         return f"{n:.{precision}f}{suffix}" if n is not None else "無資料"
@@ -614,6 +664,7 @@ def daily(current):
     if top:
         lines.append("• 目前運行容器 CPU 用量最高")
         lines.extend(f"  {item['metric']['name']} {float(item['value'][1]):.1f}%（單核心）" for item in top)
+    lines.extend(["", "🤖 AI Token 用量（過去 24 小時）", *ai_lines])
     lines.extend(["", "🔔 異常與定期活動", *recent_alerts, *routines, "",
                   f"🗓️ 主機監控涵蓋 {value(coverage, ' 小時')}／24 小時；RAPL 計量範圍可能重疊。"])
     totals = {
@@ -629,7 +680,7 @@ def daily(current):
         "max_cpu_temperature": temperature, "platform_kwh": energy["psys"],
         "platform_recent_watts": power["psys"], "coverage_hours": coverage,
         "groups": groups, "error_samples": error_facts,
-        "alert_summary": recent_alerts[0],
+        "alert_summary": recent_alerts[0], "ai_usage": ai_facts,
     }
     fallback = [
         f"服務運行 {running} 個，systemd 失敗 {failed} 個、容器不健康 {unhealthy} 個。",

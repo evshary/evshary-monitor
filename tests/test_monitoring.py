@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import docker_reader
 import collect_host
+import collect_ai_usage
 import reporter
 import summarize_report
 
@@ -98,6 +99,45 @@ class MonitoringRegressionTests(unittest.TestCase):
         with patch.object(reporter, "count", return_value=0):
             summary = reporter.routine_summary({"failed": [], "news_events": events})
         self.assertIn("  新聞下載容器：建立 1 次，移除 1 次", summary)
+
+    def test_ai_usage_deduplication_and_unknown_counts(self):
+        now = 40 * collect_ai_usage.DAY
+        source = "evshary-news"
+        measured = {"id": "cursor1", "time": now - 60, "feature": "summary", "provider": "codex_cli",
+                    "model": "unknown", "failed": False, "partial": False, "calls": 1, "measured_calls": 1,
+                    "tokens": {"input_tokens": 100, "cached_input_tokens": 40,
+                               "output_tokens": 20, "reasoning_output_tokens": 5}}
+        missing = {**measured, "id": "cursor2", "failed": True, "tokens": None, "measured_calls": 0}
+        with patch.object(collect_ai_usage, "source_records", return_value=iter([measured, missing])), patch.dict(collect_ai_usage.SOURCES, {source: ("journal",)}, clear=True):
+            state = collect_ai_usage.update({}, now)
+        with patch.object(collect_ai_usage, "source_records", return_value=iter([measured, missing])), patch.dict(collect_ai_usage.SOURCES, {source: ("journal",)}, clear=True):
+            state = collect_ai_usage.update(state, now + 60)
+        report, metrics = collect_ai_usage.render(state, now + 60)
+        result = report["services"][source]["periods"]["24h"]
+        self.assertEqual(result["tokens"]["total_tokens"], 120)
+        self.assertEqual(result["operations"], 2)
+        self.assertEqual(result["measured"], 1)
+        self.assertEqual(result["failed"], 1)
+        self.assertIn('kind="total_tokens"} 120', metrics)
+        self.assertIsNone(collect_ai_usage.summarize([missing])["tokens"]["total_tokens"])
+        self.assertIsNone(collect_ai_usage.normalize_tokens({"input_tokens": 5, "cached_input_tokens": 6, "output_tokens": 1}))
+        with patch.object(collect_ai_usage, "source_records", side_effect=RuntimeError), patch.dict(collect_ai_usage.SOURCES, {source: ("journal",)}, clear=True), patch("builtins.print"):
+            state = collect_ai_usage.update(state, now + 120)
+        self.assertFalse(state[source]["up"])
+        self.assertEqual(len(state[source]["records"]), 2)
+
+    def test_monitor_ai_logs_only_usage_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events"
+            path.write_text(json.dumps({"type": "item.completed", "item": {"text": "private response"}}) + "\n" +
+                            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 3, "output_tokens": 4}}) + "\n")
+            with patch("builtins.print") as mocked:
+                summarize_report.log_usage(path, 0)
+            message = mocked.call_args.args[0]
+            self.assertNotIn("private response", message)
+            usage = json.loads(message.removeprefix("monitor-token-usage "))
+            self.assertEqual(usage["input_tokens"], 10)
+            self.assertTrue(usage["complete"])
 
     def test_log_cursor_survives_repeated_queries(self):
         state = {}

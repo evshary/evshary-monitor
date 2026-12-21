@@ -59,6 +59,28 @@ NoNewPrivileges=true
 [Install]
 WantedBy=default.target
 UNIT
+cat > "$units/evshary-monitor-ai-usage.service" <<UNIT
+[Unit]
+Description=Collect per-service AI usage metrics
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 "$project/scripts/collect_ai_usage.py"
+TimeoutStartSec=120s
+NoNewPrivileges=true
+UNIT
+cat > "$units/evshary-monitor-ai-usage.timer" <<UNIT
+[Unit]
+Description=Collect per-service AI usage every five minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=300s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
 cat > "$units/evshary-monitor-watchdog.service" <<UNIT
 [Unit]
 Description=Check monitoring availability independently
@@ -86,5 +108,5 @@ if [[ -f "$units/evshary-monitor-ai.timer" ]]; then
     rm -f "$units/evshary-monitor-ai.timer"
     systemctl --user daemon-reload
 fi
-systemctl --user enable --now evshary-monitor-host.timer evshary-monitor-ai.path evshary-monitor-docker-reader.service evshary-monitor-watchdog.timer
-systemctl --user start evshary-monitor-host.service
+systemctl --user enable --now evshary-monitor-host.timer evshary-monitor-ai.path evshary-monitor-docker-reader.service evshary-monitor-watchdog.timer evshary-monitor-ai-usage.timer
+systemctl --user start evshary-monitor-host.service evshary-monitor-ai-usage.service

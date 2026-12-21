@@ -2,7 +2,7 @@
   "uid": "evshary-server",
   "title": "伺服器安全與資源監控",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "1m",
   "time": {
     "from": "now-6h",
@@ -383,6 +383,13 @@
         },
         "overrides": []
       }
+    }
+  ],
+  "links": [
+    {
+      "title": "AI Token 用量",
+      "type": "link",
+      "url": "/d/evshary-ai-usage"
     }
   ]
 }

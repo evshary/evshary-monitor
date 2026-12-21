@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import time
 
+from collect_ai_usage import FIELDS, normalize_tokens
+
 ROOT = Path(__file__).resolve().parents[1]
 QUEUE = ROOT / "runtime/ai/requests"
 RESULTS = ROOT / "runtime/ai/results"
@@ -44,6 +46,28 @@ def read_request(path):
     if not isinstance(job, dict) or not isinstance(job.get("facts"), dict) or not isinstance(job.get("expires"), (int, float)):
         raise ValueError("Invalid request")
     return job
+
+
+def log_usage(events_path, status):
+    values = []
+    complete = status == 0
+    if events_path.exists():
+        with events_path.open(encoding="utf-8", errors="replace") as events:
+            for line in events:
+                try:
+                    event = json.loads(line)
+                    if event.get("type") == "turn.completed":
+                        usage = normalize_tokens(event.get("usage") or {})
+                        if usage is None:
+                            complete = False
+                        else:
+                            values.append(usage)
+                except (ValueError, AttributeError):
+                    complete = False
+    counts = {field: sum(value[field] for value in values) for field in FIELDS
+              if values and all(value[field] is not None for value in values)}
+    print("monitor-token-usage " + json.dumps({"stage": "daily-summary", "status": status,
+                                             "complete": bool(values) and complete, **counts}), flush=True)
 
 
 def run():
@@ -92,22 +116,30 @@ def run():
                 "--ask-for-approval", "never", "exec", "--sandbox", "read-only",
                 "--ignore-user-config", "--no-subagents", "--disable", "shell_tool", "--disable", "unified_exec",
                 "-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="low"',
-                "--skip-git-repo-check", "--ephemeral", "--color", "never",
+                "--skip-git-repo-check", "--ephemeral", "--json", "--color", "never",
                 "--output-schema", str(schema), "-o", str(output), "-",
             ]
+            events_path = work / "usage-events.jsonl"
+            status = 1
             try:
-                subprocess.run(command, input=prompt, cwd=work, text=True,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=90, check=True)
+                with events_path.open("w") as events:
+                    subprocess.run(command, input=prompt, cwd=work, text=True,
+                                   stdout=events, stderr=subprocess.DEVNULL, timeout=90, check=True)
                 result = json.loads(output.read_text())
                 summary = [line.strip()[:160] for line in result["summary"]
                            if isinstance(line, str) and line.strip()][:4]
                 if not summary:
                     raise ValueError("Empty summary")
                 write_json(result_path, {"summary": summary})
+                status = 0
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    status = 124
+                elif isinstance(exc, subprocess.CalledProcessError):
+                    status = exc.returncode
                 write_json(result_path, {"error": type(exc).__name__})
             finally:
+                log_usage(events_path, status)
                 job_path.unlink(missing_ok=True)
 
 

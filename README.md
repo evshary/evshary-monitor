@@ -79,6 +79,34 @@ AI 僅接收結構化統計與錯誤分類，實際日誌範例保留於報告�
 預設包含 PackageKit。新聞下載的一次性 `news-fetch` 容器之正常建立與移除
 亦列入每日報告，非零退出、OOM、重啟及異常狀態維持即時告警。
 
+## AI Token 用量
+
+Grafana 的 [AI Token 用量](http://127.0.0.1:3010/d/evshary-ai-usage) Dashboard
+顯示各服務過去 24 小時、7 天及 30 天已知用量、功能與模型、呼叫情況及採集狀態。
+每日報告也列入各服務的過去 24 小時用量。
+
+| 服務 | 資料來源 |
+| --- | --- |
+| evshary-news | 新聞 systemd worker 的 `news-token-usage` journald 紀錄 |
+| evshary-monitor | 每日 AI 摘要的 Codex JSON 完成事件 |
+| tutoring-production | 正式課輔 OCRAttempt 已完成的嘗試 |
+| tutoring-development | 開發課輔 OCRAttempt 已完成的嘗試 |
+
+主機端 `evshary-monitor-ai-usage.timer` 每五分鐘採集一次；首次讀取最近
+30 天仍可取得的紀錄，其後以重疊時間範圍補收，依 journal cursor 或 OCR attempt ID
+去重。只保存時間、操作類型、模型、結果及用量，不輸出 prompt、回應或 OCR 個資。
+舊紀錄或失敗呼叫可能未提供用量，已知總數是已取得的下限；零筆用量紀錄不代表
+未啟用追蹤前沒有使用。OCR 統計以已結束的處理嘗試計數，並包含重試。
+
+總 Token = Input + Output。Cached Input 和 Reasoning Output 分別為其子集。
+來源未回報的模型或用量顯示未知，訂閱額度不能由此精確換算。
+監控摘要本身在報告生成後發生的用量將計入後續統計。
+
+若某服務最近 24 小時已知用量超過 `AI_TOKEN_SPIKE_MIN`（預設 100000），
+且超過前七天日均的 `AI_TOKEN_SPIKE_RATIO` 倍（預設 3），在具備足夠歷史與基準
+用量紀錄時發出即時通知。設成 `AI_TOKEN_SPIKE_RATIO=0` 停用突增告警。
+資料來源失敗及採集資料過期也會告警。Grafana 趨勢圖自啟用採集起累積歷史。
+
 ## auditd
 
 主機稽核需要管理員權限，安裝後 Vector 會收集
