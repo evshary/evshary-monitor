@@ -195,12 +195,29 @@ def docker_time(value):
         return 0
 
 
+def backup_stop(name, container, current):
+    """A clean stop during an active backup can retain Docker's last health result."""
+    service = BACKUP_SERVICES.get(name)
+    if (not service or container["state"] != "exited" or not container.get("id")
+            or container.get("oom") or container.get("exit_code") != 0):
+        return False
+    sampled = current.get("container_sampled_at", current.get("time", time.time()))
+    finished = docker_time(container.get("finished"))
+    return any(run.get("containers", {}).get(service) == container["id"]
+               and run["status"] in {"running", "success"}
+               and run["start"] <= finished <= sampled <= run["start"] + BACKUP_MAX_SECONDS
+               and (run["status"] == "running" or sampled < run.get("end", 0))
+               for run in current.get("backup_runs", []))
+
+
 def backup_transition(name, old, container, current):
     service = BACKUP_SERVICES.get(name)
     if (not service or old is None or not old.get("id") or old["id"] != container.get("id")
             or container.get("oom") or container.get("exit_code") != 0
-            or old.get("restarts") != container.get("restarts") or container.get("health") == "unhealthy"):
+            or old.get("restarts") != container.get("restarts")):
         return False
+    if container["state"] == "exited":
+        return old["state"] == "running" and backup_stop(name, container, current)
     now = current.get("time", time.time())
     finished = docker_time(container.get("finished"))
     started = docker_time(container.get("started"))
@@ -211,8 +228,6 @@ def backup_transition(name, old, container, current):
         end = run.get("end", now)
         if not begin <= finished <= end <= begin + BACKUP_MAX_SECONDS:
             continue
-        if container["state"] == "exited" and old["state"] == "running" and run["status"] == "running":
-            return True
         if (container["state"] == "running" and old["state"] in {"running", "exited"}
                 and old.get("started") != container.get("started") and finished <= started <= end
                 and (old["state"] != "running" or old["ports"] == container["ports"])):
@@ -344,7 +359,16 @@ def check_inventory(current, previous):
             if (container.get("state") == "exited" and container.get("exit_code", 0) not in {0, 130, 143}
                     and (not old or old.get("state") != "exited" or old.get("exit_code") != container.get("exit_code"))):
                 alerts.append(f"容器異常退出 {name} (exit={container['exit_code']})")
-            if container.get("health") == "unhealthy" and (not old or old.get("health") != "unhealthy"):
+            # Recheck across snapshots even if the health value did not change.
+            deferred = old and backup_stop(name, old, previous)
+            still_stopped = (deferred and old["id"] == container.get("id")
+                             and old.get("restarts") == container.get("restarts")
+                             and backup_stop(name, container, current))
+            if deferred and container["state"] == "exited" and not still_stopped:
+                alerts.append(f"課輔備份後容器未恢復 {name}")
+            planned_stop = container["state"] == "exited" and (backup or still_stopped)
+            if (container.get("health") == "unhealthy" and not planned_stop
+                    and (not old or old.get("health") != "unhealthy" or deferred)):
                 alerts.append(f"容器健康檢查失敗 {name}")
         for name in previous["containers"].keys() - current["containers"].keys():
             if not routine_transient_container(previous["containers"][name]) and not deployment_transition(previous["containers"][name], None, current, previous) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
@@ -867,6 +891,7 @@ INCIDENT_PREFIXES = (
     "systemd 服務失敗 ", "CPU 溫度超過", "CPU 使用率持續偏高", "RAM 使用率超過",
     "根磁碟使用率超過", "監控採集目標離線", "5 分鐘未收到 Ubuntu 採集心跳",
     "課輔備份或服務恢復失敗", "課輔備份超過", "課輔自動備份或監控紀錄失敗",
+    "課輔備份後容器未恢復 ",
 )
 INCIDENT_TTL = 360
 

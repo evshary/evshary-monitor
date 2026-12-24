@@ -150,7 +150,7 @@ class MonitoringRegressionTests(unittest.TestCase):
                      "ports": "8000/tcp", "health": "healthy", "exit_code": 0, "oom": False, "restarts": 0}
         old = {"ports": [], "services": [], "failed": [], "containers": {name: container}, "hashes": {}, "time": start - 10}
         active = {"id": "backup", "start": start, "status": "running", "containers": {"web": container["id"]}}
-        stopped = {**container, "state": "exited", "finished": stamp(start + 2), "ports": ""}
+        stopped = {**container, "state": "exited", "finished": stamp(start + 2), "ports": "", "health": "unhealthy"}
         during = {**old, "time": start + 4, "backup_runs": [active], "containers": {name: stopped}}
         self.assertEqual(reporter.check_inventory(during, old), [])
         restarted = {**container, "started": stamp(start + 10), "finished": stamp(start + 2)}
@@ -158,6 +158,24 @@ class MonitoringRegressionTests(unittest.TestCase):
         after = {**old, "time": start + 60, "backup_runs": [success], "containers": {name: restarted}}
         self.assertEqual(reporter.check_inventory(after, old), [])
         self.assertEqual(reporter.check_inventory(after, during), [])
+        self.assertEqual(reporter.check_inventory(during, during), [])
+        self.assertFalse(reporter.incident_triggers(reporter.check_inventory(during, old)))
+        # The backup can finish while the collector is reading the rest of the inventory.
+        mixed = {**during, "time": start + 13, "container_sampled_at": start + 4, "backup_runs": [success]}
+        self.assertEqual(reporter.check_inventory(mixed, old), [])
+        self.assertEqual(reporter.check_inventory(after, mixed), [])
+        for row, expected in ((stopped, "課輔備份後容器未恢復"),
+                              ({**restarted, "health": "unhealthy"}, "容器健康檢查失敗")):
+            persistent = {**after, "containers": {name: row}}
+            alerts = reporter.check_inventory(persistent, during)
+            self.assertIn(f"{expected} {name}", alerts)
+            if row["state"] == "running":
+                self.assertEqual(alerts, [f"容器健康檢查失敗 {name}"])
+            self.assertTrue(reporter.incident_triggers(alerts))
+            self.assertEqual(reporter.check_inventory(persistent, persistent), [])
+        for change in ({"id": "b" * 64}, {"exit_code": 1}, {"oom": True}, {"finished": stamp(start - 1)}):
+            invalid = {**during, "containers": {name: {**stopped, **change}}}
+            self.assertIn(f"容器健康檢查失敗 {name}", reporter.check_inventory(invalid, old))
         self.assertTrue(reporter.check_inventory({**after, "backup_runs": []}, old))
         for change in ({"id": "b" * 64}, {"started": stamp(start + 50)}, {"restarts": 1}, {"oom": True}, {"health": "unhealthy"}):
             self.assertTrue(reporter.check_inventory({**after, "containers": {name: {**restarted, **change}}}, old))

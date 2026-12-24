@@ -174,6 +174,7 @@ def collect():
     containers = {}
     monitor_containers = {}
     container_ids = {}
+    container_sampled_at = time.time()
     for line in run("docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}").splitlines():
         item = json.loads(line)
         monitor_project = "com.docker.compose.project=evshary-monitor" in item.get("Labels", "").split(",")
@@ -242,7 +243,7 @@ def collect():
         pending_updates = security_updates = None
     result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": backup_runs(), "deployment_runs": deployment_runs(),
-              "container_fault_events": container_fault_events(),
+              "container_sampled_at": container_sampled_at, "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:
         alerts = run("docker", "exec", "evshary-monitor-crowdsec-1", "cscli",
