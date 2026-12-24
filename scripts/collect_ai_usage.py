@@ -16,6 +16,7 @@ PERIODS = {"24h": DAY, "7d": 7 * DAY, "30d": 30 * DAY}
 FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 SOURCES = {
     "evshary-news": ("journal", "news-token-usage", ("evshary-news-summarize.service", "evshary-news-refresh.service")),
+    "evshary-study": ("journal", "news-token-usage", ("evshary-study-dictionary.service",)),
     "evshary-monitor": ("journal", "monitor-token-usage", ("evshary-monitor-ai.service",)),
     "tutoring-production": ("ocr", "tutoring-web-1"),
     "tutoring-development": ("ocr", "tutoring-development-web-1"),
