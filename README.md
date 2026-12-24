@@ -92,6 +92,18 @@ Dashboard 與每日報告；每日摘要以 `daily-summary` 記錄。
 容器 ID 辨識正常停啟，列入每日報告。正常停機時 Docker 可能保留不健康狀態，
 監控會在備份完成後的下一次採集複查。若容器仍停止或仍不健康，會發出告警。
 備份失敗、超過 15 分鐘未完成、非零退出、OOM 及其他健康檢查失敗仍即時告警。
+課輔以快照完成時間判斷備份是否逾期，另行檢查服務恢復結果。services 以
+`evshary-services-backup.service` 的成功完成紀錄為準。兩者超過 26 小時未確認
+成功備份會通知一次，下一次成功後重新計時。
+
+主機每分鐘檢查課輔正式版的就緒端點、開發版的通行碼轉址、services 的 Google
+登入轉址，以及兩條 Cloudflare Tunnel 的 `/ready`。同一項連續三次失敗才通知。
+這些檢查經由主機本機網路完成，涵蓋代理和 Tunnel 連線狀態。公開網址的 Cloudflare
+存取規則與外部使用者的實際連線仍須另行確認。
+
+即時日誌告警按容器分開計算。五分鐘內出現 20 筆錯誤關鍵字或 5 筆 HTTP 5xx
+會觸發通知。測試容器不列入門檻，課輔備份時窗內的代理 503 只列入日報。
+SSH、稽核、排程及各類錯誤統計各自保存進度，單項查詢失敗時其他檢查仍會執行。
 
 ## 主機重新開機
 
@@ -118,6 +130,9 @@ python3 ../evshary-monitor/scripts/track_deploy.py --project evshary-services --
   docker compose --env-file .env.production up -d --build --wait news
 ```
 
+完整部署會依 Compose 服務清單檢查應運行的容器。局部部署請用 `--service` 指定
+目標和必要依賴。一次性工作如課輔資料庫遷移需用 `--one-shot migrate` 明確標示，
+並確認退出碼為 0。容器消失、意外退出或健康檢查未通過會記錄為部署失敗。
 只有時間及容器身分與部署紀錄相符的正常停啟／重建列入每日報告。部署失敗、超過
 30 分鐘、OOM、異常退出或健康檢查失敗仍即時告警。未記錄的單次重啟會通知但省略
 AI 分析；同一容器 10 分鐘內反覆重啟兩次或 Docker 提供故障證據才觸發分析。
@@ -132,6 +147,7 @@ Grafana 的 [AI Token 用量](http://127.0.0.1:3010/d/evshary-ai-usage) Dashboar
 | 服務 | 資料來源 |
 | --- | --- |
 | evshary-news | 新聞 systemd worker 的 `news-token-usage` journald 紀錄 |
+| evshary-study | 字典服務 `evshary-study-dictionary.service` 的 `news-token-usage` 紀錄 |
 | evshary-monitor | 每日 AI 摘要的 Codex JSON 完成事件 |
 | tutoring-production | 正式課輔 OCRAttempt 已完成的嘗試 |
 | tutoring-development | 開發課輔 OCRAttempt 已完成的嘗試 |
