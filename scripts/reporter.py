@@ -1183,10 +1183,34 @@ def reserve_incident(state, alerts, now):
         return
     job_id = "incident-" + now.strftime("%Y%m%d-%H%M%S-%f")
     jobs[job_id] = {"id": job_id, "created": created, "alerts": list(triggers.values()), "requested": False}
-    jobs[job_id]["services"] = sorted({alert.service for alert in alerts if isinstance(alert, Alert)
-                                       and alert.service and not alert.kind.startswith("deployment_")
-                                       and f"{alert.kind}:{alert.service}" in triggers})
-    history.append({"time": created, "keys": list(triggers)})
+    events = [alert for alert in alerts if isinstance(alert, Alert) and f"{alert.kind}:{alert.service}" in triggers]
+    jobs[job_id]["services"] = sorted({alert.service for alert in events
+                                       if alert.service and not alert.kind.startswith("deployment_")})
+    if len(events) == len(triggers):
+        jobs[job_id]["kinds"] = sorted({alert.kind for alert in events})
+    history.append({"id": job_id, "time": created, "keys": list(triggers)})
+
+
+def analysis_needed(job, facts, current):
+    """Spend a slot only for an active fault or evidence that can explain a transient one."""
+    kinds = set(job.get("kinds", []))
+    if not kinds or not kinds <= {"exit", "health", "probe"}:
+        return True
+    if not current or time.time() - current.get("time", 0) > 180:
+        return True
+    targets = set(job["services"])
+    for name in targets:
+        row = current.get("containers", {}).get(name)
+        if not row or row["state"] != "running" or row.get("health") not in {"healthy", "none", None}:
+            return True
+        if current.get("probes", {}).get(name, "ok") != "ok":
+            return True
+        if name == "tutoring-web-1" and current.get("probes", {}).get("tutoring-proxy-1", "ok") != "ok":
+            return True
+    if any(row["service"] in targets and row["action"] == "oom" for row in facts.get("docker_faults", [])):
+        return True
+    return any(row["service"] in targets and row["category"] != "其他錯誤或事件"
+               for row in facts.get("events", []))
 
 
 def incident_category(message):
@@ -1358,6 +1382,11 @@ def advance_incidents(state, executor, pending_future, current):
                 facts = future.result()
             except Exception:
                 facts = {"alerts": job["alerts"], "unavailable": ["事件證據採集"]}
+            if not analysis_needed(job, facts, current):
+                state["incident_history"] = [row for row in state.get("incident_history", []) if row.get("id") != job_id]
+                del jobs[job_id]
+                print("AI analysis skipped: service healthy without supporting fault evidence", flush=True)
+                return None
             path = AI_REQUESTS / f"request-{job_id}.json"
             result_path = AI_RESULTS / f"result-{job_id}.json"
             if not path.exists() and not result_path.exists():
@@ -1419,7 +1448,8 @@ def ai_usage_summary():
 
 def daily(current):
     running = sum(c["state"] == "running" for c in current["containers"].values())
-    unhealthy = sum(c.get("health") == "unhealthy" for c in current["containers"].values())
+    unhealthy = sum(c.get("health") == "unhealthy" and not is_test_service(name)
+                    for name, c in current["containers"].items())
     failed = len(current["failed"])
     ssh = ssh_summary()
     ssh_failed = count(SSH, FAILED, "24h")
@@ -1524,21 +1554,32 @@ def write_json(path, data):
     temp.replace(path)
 
 
-def prepare_report(current, now):
+def prepare_report(current, now, active_alerts=()):
     draft = daily(current)
     job_id = now.strftime("%Y%m%d-%H%M%S-%f")
     draft.update({"id": job_id, "date": str(now.date()), "created": time.time(),
                   "title": f"📋 伺服器每日報告｜{now:%Y-%m-%d %H:%M}"})
-    if ai_summary_enabled():
+    facts = draft["facts"]
+    noteworthy = (active_alerts or facts["systemd_failed"] or facts["containers_unhealthy"]
+                  or facts["crowdsec_alerts"] or facts["http_5xx"] - facts["http_5xx_test"] >= 5
+                  or any(run["status"] == "failed" and run["start"] >= now.timestamp() - 86400
+                         for run in current.get("backup_runs", [])))
+    draft["active_alerts"] = list(active_alerts)
+    draft["ai_requested"] = bool(ai_summary_enabled() and noteworthy)
+    if draft["ai_requested"]:
         AI_REQUESTS.mkdir(exist_ok=True)
+        facts = {**facts, "active_alerts": [redact(line, 120) for line in active_alerts[:8]]}
+        # The daily summary needs totals, not the full input/output breakdown for every service.
+        facts["ai_usage"] = {name: {"total_tokens": usage["tokens"]["total_tokens"], "failed": usage["failed"]}
+                             for name, usage in facts["ai_usage"].items() if usage["operations"] or not usage["up"]}
         write_json(AI_REQUESTS / f"request-{job_id}.json",
-                   {"facts": draft["facts"], "expires": time.time() + 180})
+                   {"facts": facts, "expires": time.time() + 180})
     return draft
 
 
 def finish_report(draft):
     result_path = AI_RESULTS / f"result-{draft['id']}.json"
-    if ai_summary_enabled() and not result_path.exists() and time.time() - draft["created"] < 180:
+    if draft.get("ai_requested", ai_summary_enabled()) and not result_path.exists() and time.time() - draft["created"] < 180:
         return None
     summary = draft["fallback"]
     heading = "📌 摘要（規則）"
@@ -1657,7 +1698,9 @@ def main():
                 now.hour >= int(os.getenv("REPORT_HOUR", "9")) and state.get("report_date") != str(now.date())
             )
         ):
-            draft_future = executor.submit(prepare_report, current, now)
+            active = [*state.get("metric_active", []), *state.get("overdue_backups", {}).values()]
+            active.extend(f"服務探測失敗 {name}" for name, failures in state.get("probe_failures", {}).items() if failures >= 3)
+            draft_future = executor.submit(prepare_report, current, now, active)
         if draft_future is not None and draft_future.done():
             try:
                 state["daily_draft"] = draft_future.result()

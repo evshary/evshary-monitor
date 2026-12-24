@@ -1,4 +1,5 @@
 import io
+from concurrent.futures import Future
 import json
 import sys
 import subprocess
@@ -210,6 +211,45 @@ class MonitoringRegressionTests(unittest.TestCase):
             self.assertEqual(len(state["incident_jobs"]), 2)
             reporter.reserve_incident(state, ["Ubuntu OOM 記錄（5 分鐘 1 筆）"], now + reporter.dt.timedelta(minutes=40))
             self.assertEqual(len(state["incident_jobs"]), 2)
+
+    def test_recovered_incident_without_evidence_releases_reserved_ai_slot(self):
+        now = reporter.dt.datetime.fromtimestamp(2_000_000_000, reporter.TZ)
+        name = "tutoring-web-1"
+        event = reporter.Alert("容器健康檢查失敗 " + name, "health", name, analyze=True)
+        current = {"time": now.timestamp(), "containers": {name: {"state": "running", "health": "healthy"}}}
+        state = {}
+        with tempfile.TemporaryDirectory() as directory, patch.object(reporter, "AI_REQUESTS", Path(directory)), \
+                patch.object(reporter, "AI_RESULTS", Path(directory)), patch.object(reporter.time, "time", return_value=now.timestamp()), \
+                patch.dict("os.environ", {"AI_INCIDENT_ENABLED": "true", "AI_INCIDENT_MAX_PER_DAY": "1"}):
+            reporter.reserve_incident(state, [event], now)
+            job_id, job = next(iter(state["incident_jobs"].items()))
+            self.assertTrue(reporter.analysis_needed(job, {"events": [{"service": name, "category": "連線遭拒"}]}, current))
+            self.assertTrue(reporter.analysis_needed(job, {}, {**current, "containers": {}}))
+            future = Future()
+            future.set_result({})
+            reporter.advance_incidents(state, None, (job_id, future), current)
+            self.assertFalse(state["incident_history"])
+            self.assertFalse(state["incident_jobs"])
+            self.assertFalse(list(Path(directory).glob("*.json")))
+            reporter.reserve_incident(state, [event], now)
+            self.assertTrue(state["incident_jobs"])
+
+    def test_daily_ai_is_only_requested_for_noteworthy_events(self):
+        now = reporter.dt.datetime.fromtimestamp(2_000_000_000, reporter.TZ)
+        facts = {"systemd_failed": 0, "containers_unhealthy": 0, "crowdsec_alerts": 0,
+                 "http_5xx": 12, "http_5xx_test": 12, "ai_usage": {}}
+        report = {"facts": facts, "fallback": ["規則摘要"], "lines": []}
+        with tempfile.TemporaryDirectory() as directory, patch.object(reporter, "AI_REQUESTS", Path(directory)), \
+                patch.object(reporter, "AI_RESULTS", Path(directory)), patch.object(reporter, "daily", return_value=report), \
+                patch.dict("os.environ", {"AI_SUMMARY_ENABLED": "true"}):
+            draft = reporter.prepare_report({}, now)
+            self.assertFalse(draft["ai_requested"])
+            self.assertIsNotNone(reporter.finish_report(draft))
+            self.assertFalse(list(Path(directory).glob("*.json")))
+            draft = reporter.prepare_report({}, now, ["根磁碟使用率超過 90%"])
+            self.assertTrue(draft["ai_requested"])
+            self.assertIsNone(reporter.finish_report(draft))
+            self.assertEqual(len(list(Path(directory).glob("*.json"))), 1)
 
     def test_incident_evidence_never_exports_raw_logs(self):
         created = 2_000_000_000
