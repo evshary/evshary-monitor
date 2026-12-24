@@ -236,18 +236,23 @@ class MonitoringRegressionTests(unittest.TestCase):
 
     def test_daily_ai_is_only_requested_for_noteworthy_events(self):
         now = reporter.dt.datetime.fromtimestamp(2_000_000_000, reporter.TZ)
-        facts = {"systemd_failed": 0, "containers_unhealthy": 0, "crowdsec_alerts": 0,
-                 "http_5xx": 12, "http_5xx_test": 12, "ai_usage": {}}
+        facts = {"systemd_failed": 0, "containers_unhealthy": 0, "crowdsec_alerts": 0, "auditd_active": True,
+                 "coverage_hours": 24, "cpu_percent_avg": 4.2, "max_cpu_temperature": 60,
+                 "ram_percent": 30, "disk_percent": 40, "http_5xx": 12, "http_5xx_test": 12, "ai_usage": {}}
         report = {"facts": facts, "fallback": ["規則摘要"], "lines": []}
         with tempfile.TemporaryDirectory() as directory, patch.object(reporter, "AI_REQUESTS", Path(directory)), \
                 patch.object(reporter, "AI_RESULTS", Path(directory)), patch.object(reporter, "daily", return_value=report), \
                 patch.dict("os.environ", {"AI_SUMMARY_ENABLED": "true"}):
-            draft = reporter.prepare_report({}, now)
+            current = {"probes": {"tutoring-proxy-1": "ok"}}
+            draft = reporter.prepare_report(current, now)
             self.assertFalse(draft["ai_requested"])
+            self.assertIn("目前沒有待處理的異常", draft["brief"])
+            self.assertEqual(len(list(reporter.telegram_chunks(draft["brief"]))), 1)
             self.assertIsNotNone(reporter.finish_report(draft))
             self.assertFalse(list(Path(directory).glob("*.json")))
-            draft = reporter.prepare_report({}, now, ["根磁碟使用率超過 90%"])
+            draft = reporter.prepare_report(current, now, ["根磁碟使用率超過 90%"])
             self.assertTrue(draft["ai_requested"])
+            self.assertIn("根磁碟使用率超過 90%", draft["brief"])
             self.assertIsNone(reporter.finish_report(draft))
             self.assertEqual(len(list(Path(directory).glob("*.json"))), 1)
 
@@ -417,6 +422,38 @@ class MonitoringRegressionTests(unittest.TestCase):
             alerts = reporter.routine_failures(state)
             self.assertEqual(len(alerts), 1)
             self.assertFalse(reporter.incident_triggers(alerts))
+
+    def test_test_activity_is_local_and_does_not_hide_security_or_oom(self):
+        service = "evshary-services-e2e-123-study-1"
+        test_event = reporter.Alert("測試容器移除", "removed", service)
+        oom = reporter.Alert("記憶體不足", "container_oom", service, analyze=True)
+        port = "新增 TCP 監聽：0.0.0.0:9000"
+        immediate, routine = reporter.separate_test_events([test_event, oom, port])
+        self.assertEqual(routine, [test_event])
+        self.assertEqual(immediate, [oom, port])
+        with tempfile.TemporaryDirectory() as directory, patch.object(reporter, "OUT", Path(directory)), \
+                patch("builtins.print"):
+            state = {}
+            reporter.publish("activity", "測試", routine, state)
+            self.assertFalse(state.get("pending"))
+            self.assertEqual(reporter.test_activity(), 1)
+
+    def test_telegram_brief_keeps_full_local_report_and_shows_latest_backup(self):
+        now = reporter.dt.datetime.fromtimestamp(2_000_000_000, reporter.TZ)
+        name = "tutoring-backup-1"
+        restart = reporter.Alert(f"容器重新啟動 {name}", "restart", name)
+        current = {"containers": {name: {"state": "running"}}, "probes": {"tutoring-proxy-1": "ok"},
+                   "backup_successes": {"課輔": now.timestamp() - 3600}}
+        brief = reporter.alert_brief([restart], current, now)
+        self.assertIn("課輔備份排程", brief)
+        self.assertIn("上次成功備份", brief)
+        with tempfile.TemporaryDirectory() as directory, patch.object(reporter, "OUT", Path(directory)), \
+                patch.dict("os.environ", {"TELEGRAM_ALERTS_ENABLED": "true"}), patch("builtins.print"):
+            state = {}
+            reporter.publish("alert", "伺服器異常", [restart], state, brief=brief)
+            filename = state["pending"][0]
+            self.assertIn(name, (Path(directory) / filename).read_text())
+            self.assertEqual(state["telegram_delivery"][filename]["text"], brief)
 
     def test_telegram_retry_skips_sent_chunks_and_does_not_block_other_alerts(self):
         with tempfile.TemporaryDirectory() as directory:

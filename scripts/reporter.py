@@ -155,7 +155,7 @@ def publish(kind, title, lines, state, brief=None):
     path = OUT / f"{kind}-{stamp}.txt"
     path.write_text(body + "\n")
     print(json.dumps({"kind": kind, "text": body}, ensure_ascii=False), flush=True)
-    if kind not in {"alert", "analysis", "boot"} or telegram_alerts_enabled():
+    if kind != "activity" and (kind not in {"alert", "analysis", "boot"} or telegram_alerts_enabled()):
         state.setdefault("pending", []).append(path.name)
         if brief is not None:
             state.setdefault("telegram_delivery", {})[path.name] = {"text": brief}
@@ -487,7 +487,7 @@ def check_inventory(current, previous):
             backup = backup_transition(name, old, container, current)
             deployment = deployment_transition(old, container, current, previous)
             if old is None and not routine and not deployment:
-                alerts.append(f"新增容器 {name} ({container['state']})")
+                alerts.append(Alert(f"新增容器 {name} ({container['state']})", "created", name))
             elif old and not routine_transition and not backup and not deployment and (old["state"] != container["state"] or old["ports"] != container["ports"]):
                 alerts.append(Alert(f"容器狀態或 Port 異動 {name} ({container['state']})", "state", name, analyze=False))
             if old and old.get("started") and container.get("started") != old["started"] and container["state"] == "running":
@@ -513,7 +513,7 @@ def check_inventory(current, previous):
                 alerts.append(Alert(f"容器健康檢查失敗 {name}", "health", name, analyze=True))
         for name in previous["containers"].keys() - current["containers"].keys():
             if not routine_transient_container(previous["containers"][name]) and not deployment_transition(previous["containers"][name], None, current, previous) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
-                alerts.append(f"容器移除 {name}")
+                alerts.append(Alert(f"容器移除 {name}", "removed", name))
         seen = {event["key"] for event in previous.get("news_events", [])}
         for event in current.get("news_events", []):
             if event["key"] not in seen and (event["action"] in {"oom", "restart"}
@@ -1015,6 +1015,86 @@ def alert_summary():
     return lines
 
 
+def test_activity():
+    since = time.time() - 86400
+    return sum(len(path.read_text().splitlines()) - 1 for path in OUT.glob("activity-*.txt")
+               if path.stat().st_mtime >= since)
+
+
+def separate_test_events(alerts):
+    # Keep security, resource exhaustion and port changes visible even during tests.
+    routine, immediate = [], []
+    for alert in alerts:
+        if (isinstance(alert, Alert) and is_test_service(alert.service)
+                and alert.kind in {"created", "removed", "restart", "exit", "health", "repeated_restart"}):
+            routine.append(alert)
+        else:
+            immediate.append(alert)
+    return immediate, routine
+
+
+def display_name(name):
+    names = {
+        "tutoring-web-1": "課輔網站", "tutoring-proxy-1": "課輔入口",
+        "tutoring-worker-1": "課輔背景工作", "tutoring-backup-1": "課輔備份排程",
+        "tutoring-development-gateway-1": "課輔開發站入口", "tutoring-development-web-1": "課輔開發站",
+        "tutoring-fixed-tunnel": "課輔 Tunnel", "evshary-services-cloudflared-1": "services Tunnel",
+        "evshary-services-gateway-1": "services 登入入口", "evshary-services-news-1": "新聞",
+        "evshary-services-study-1": "學習服務", "evshary-services-auth-1": "services 登入驗證",
+        "evshary-services-timer-1": "計時器", "evshary-services-portal-1": "services 首頁",
+    }
+    return names.get(name, name)
+
+
+def alert_brief(alerts, current, now):
+    current = current or {}
+    rows = current.get("containers", {})
+    probes = current.get("probes", {})
+    messages = []
+    for alert in alerts:
+        if not isinstance(alert, Alert) or not alert.service:
+            messages.append(str(alert))
+            continue
+        name = display_name(alert.service)
+        if alert.kind == "restart":
+            row = rows.get(alert.service, {})
+            status = "已運行" if row.get("state") == "running" else "狀態待確認"
+            if row.get("health") == "healthy":
+                status = "健康檢查通過"
+            elif row.get("health") == "unhealthy":
+                status = "健康檢查失敗"
+            messages.append(f"{name}已重啟，{status}")
+        elif alert.kind == "probe":
+            messages.append(f"{name}連續 3 次探測失敗，{probes.get(alert.service, '請檢查服務')}")
+        elif alert.kind == "health":
+            messages.append(f"{name}健康檢查失敗")
+        elif alert.kind == "exit":
+            code = re.search(r"exit=(\d+)", alert)
+            messages.append(f"{name}異常退出" + (f"（代碼 {code[1]}）" if code else ""))
+        elif alert.kind == "container_oom":
+            messages.append(f"{name}因記憶體不足而停止")
+        elif alert.kind == "repeated_restart":
+            messages.append(f"{name}短時間內反覆重啟")
+        else:
+            messages.append(str(alert).replace(alert.service, name))
+    only_restart = all(isinstance(a, Alert) and a.kind == "restart"
+                       and rows.get(a.service, {}).get("state") == "running"
+                       and rows[a.service].get("health") in {None, "healthy", "none"} for a in alerts)
+    title = "🟡 服務重啟" if only_restart else "⚠️ 需要確認"
+    lines = [f"{title}｜{now:%m/%d %H:%M}", *("• " + line for line in messages[:8])]
+    if len(messages) > 8:
+        lines.append(f"另有 {len(messages)-8} 項，詳見本機告警紀錄。")
+    if any(isinstance(a, Alert) and a.service == "tutoring-backup-1" for a in alerts):
+        last = current.get("backup_successes", {}).get("課輔")
+        if last:
+            lines.append(f"上次成功備份 {dt.datetime.fromtimestamp(last, TZ):%m/%d %H:%M}")
+        if probes.get("tutoring-proxy-1") == "ok":
+            lines.append("課輔網站就緒檢查通過。")
+        if only_restart and rows.get("tutoring-backup-1", {}).get("state") == "running":
+            lines.append("下次備份後會再確認結果。")
+    return "\n".join(lines)
+
+
 def redact(text, max_length=230):
     """Bound excerpts and remove common credentials, queries, and personal identifiers."""
     text = " ".join(str(text).split())
@@ -1359,6 +1439,26 @@ def incident_result_lines(job, result):
     return lines
 
 
+def analysis_brief(job, result, lines):
+    time_label = dt.datetime.fromtimestamp(job["created"], TZ).strftime("%m/%d %H:%M")
+    services = "、".join(display_name(name) for name in job.get("services", []))
+    title = f"🔎 {services or '事故分析'}｜{time_label}"
+    analysis = result.get("analysis")
+    if not isinstance(analysis, dict):
+        return "\n".join([title, *lines[:2], lines[-1]])
+    confidence = analysis.get("confidence", "未知")
+    summary = [title, "狀態｜" + redact(analysis.get("status", "待確認"), 160),
+               "影響｜" + redact(analysis.get("impact", "待確認"), 120)]
+    if confidence in {"高", "中"}:
+        summary.append(f"可能原因（信心{confidence}）｜" + redact(analysis.get("cause", "未知"), 140))
+    else:
+        summary.append("原因尚未確認，現有證據有限。")
+    if isinstance(analysis.get("next_steps"), list) and analysis["next_steps"]:
+        summary.append("下一步｜" + redact(analysis["next_steps"][0], 140))
+    summary.append(lines[-1])
+    return "\n".join(summary)
+
+
 def advance_incidents(state, executor, pending_future, current):
     now = time.time()
     jobs = state.get("incident_jobs", {})
@@ -1370,7 +1470,9 @@ def advance_incidents(state, executor, pending_future, current):
                 result = json.loads(result_path.read_text()) if result_path.exists() else {}
             except (OSError, ValueError):
                 result = {}
-            publish("analysis", f"🤖 AI 異常分析｜{dt.datetime.fromtimestamp(job['created'], TZ):%Y-%m-%d %H:%M}", incident_result_lines(job, result), state)
+            lines = incident_result_lines(job, result)
+            publish("analysis", f"🤖 AI 異常分析｜{dt.datetime.fromtimestamp(job['created'], TZ):%Y-%m-%d %H:%M}",
+                    lines, state, brief=analysis_brief(job, result, lines))
             request_path.unlink(missing_ok=True)
             del jobs[job_id]
     if pending_future is not None and pending_future[1].done():
@@ -1519,6 +1621,9 @@ def daily(current):
         lines.append("• 目前運行容器 CPU 用量最高")
         lines.extend(f"  {item['metric']['name']} {float(item['value'][1]):.1f}%（單核心）" for item in top)
     lines.extend(["", "🤖 AI Token 用量（過去 24 小時）", *ai_lines])
+    test_events = test_activity()
+    if test_events:
+        routines.append(f"  E2E 測試容器活動 {test_events} 筆，詳見本機 activity 紀錄")
     lines.extend(["", "🔔 異常與定期活動", *recent_alerts, *routines, "",
                   f"🗓️ 主機監控涵蓋 {value(coverage, ' 小時')}／24 小時；RAPL 計量範圍可能重疊。"])
     totals = {
@@ -1541,7 +1646,7 @@ def daily(current):
         f"CrowdSec 告警 {crowdsec if crowdsec is not None else '無資料'} 則；SSH 失敗相關 {ssh_failed} 筆、HTTP 5xx {totals['http_5xx']} 筆。",
         f"CPU 平均 {value(cpu, '%')}，平台近 5 分鐘平均功率 {value(power['psys'], ' W')}。詳情見下方。",
     ]
-    return {"lines": lines, "facts": totals, "fallback": fallback}
+    return {"lines": lines, "facts": totals, "fallback": fallback, "test_events": test_events}
 
 
 def ai_summary_enabled():
@@ -1552,6 +1657,66 @@ def write_json(path, data):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(data, ensure_ascii=False))
     temp.replace(path)
+
+
+def daily_brief(draft, current):
+    facts = draft["facts"]
+    issues = list(draft.get("active_alerts", []))
+    checks = current.get("probes", {})
+    if not checks:
+        issues.append("入口探測資料缺失")
+    elif any(result != "ok" for result in checks.values()):
+        issues.extend(f"{display_name(name)}探測未通過" for name, result in checks.items() if result != "ok")
+    if facts["systemd_failed"]:
+        issues.append(f"{facts['systemd_failed']} 個系統服務失敗")
+    if facts["containers_unhealthy"]:
+        issues.append(f"{facts['containers_unhealthy']} 個容器未通過健康檢查")
+    if facts["crowdsec_alerts"] is None or not facts["auditd_active"]:
+        issues.append("安全監控資料不完整")
+    elif facts["crowdsec_alerts"]:
+        issues.append(f"安全告警 {facts['crowdsec_alerts']} 則")
+    if facts["coverage_hours"] is None or facts["coverage_hours"] < 23:
+        issues.append("過去一天的主機監控資料不完整")
+    failures = facts["http_5xx"] - facts["http_5xx_test"]
+    if failures:
+        issues.append(f"非測試 HTTP 5xx 回應 {failures} 筆")
+    if any(run["status"] == "failed" and run["start"] >= draft["created"] - 86400
+           for run in current.get("backup_runs", [])):
+        issues.append("課輔備份或服務恢復曾失敗")
+    lines = [draft["title"], "⚠️ 待確認" if issues else "🟢 目前沒有待處理的異常"]
+    lines.extend("• " + str(item) for item in dict.fromkeys(issues[:5]))
+    if len(issues) > 5:
+        lines.append("其餘項目見本機報告。")
+    if checks:
+        lines.append(f"入口與 Tunnel｜{sum(v == 'ok' for v in checks.values())}/{len(checks)} 項通過")
+    backups = []
+    for service, stamp in current.get("backup_successes", {}).items():
+        value = dt.datetime.fromtimestamp(stamp, TZ).strftime("%m/%d %H:%M") if stamp else "待確認"
+        backups.append(f"{'services' if service == 'evshary-services' else service} {value}")
+    if backups:
+        lines.append("上次備份｜" + " · ".join(backups))
+    activity = Counter("測試" if is_test_service(run["project"]) else "部署"
+                       for run in current.get("deployment_runs", []) if run["status"] == "success")
+    if activity or draft.get("test_events"):
+        lines.append(f"例行活動｜部署 {activity['部署']} 次 · 測試部署 {activity['測試']} 次 · 測試容器事件 {draft.get('test_events', 0)} 筆")
+    values = [f"{title} {facts[key]:.1f}{unit}" for title, key, unit in (
+        ("CPU 平均", "cpu_percent_avg", "%"), ("最高溫", "max_cpu_temperature", "°C"),
+        ("記憶體", "ram_percent", "%"), ("磁碟", "disk_percent", "%")) if facts[key] is not None]
+    if values:
+        lines.append(" · ".join(values))
+    usage = facts["ai_usage"]
+    if usage:
+        totals = [(name, row["tokens"]["total_tokens"]) for name, row in usage.items() if row["operations"]]
+        total = sum(value or 0 for _, value in totals)
+        incomplete = any(not row["up"] or row["partial"] or row["measured"] < row["operations"] for row in usage.values())
+        lines.append(f"AI 用量｜{total:,} tokens" + ("（部分資料缺失）" if incomplete else ""))
+        if total:
+            labels = {"evshary-monitor": "監控", "evshary-news": "新聞", "evshary-study": "學習",
+                      "tutoring-production": "課輔", "tutoring-development": "課輔開發"}
+            lines.append(" · ".join(f"{labels.get(name, name)} {value:,}" for name, value in totals if value))
+    else:
+        lines.append("AI 用量｜資料暫時無法取得")
+    return "\n".join(lines)
 
 
 def prepare_report(current, now, active_alerts=()):
@@ -1565,6 +1730,7 @@ def prepare_report(current, now, active_alerts=()):
                   or any(run["status"] == "failed" and run["start"] >= now.timestamp() - 86400
                          for run in current.get("backup_runs", [])))
     draft["active_alerts"] = list(active_alerts)
+    draft["brief"] = daily_brief(draft, current)
     draft["ai_requested"] = bool(ai_summary_enabled() and noteworthy)
     if draft["ai_requested"]:
         AI_REQUESTS.mkdir(exist_ok=True)
@@ -1682,8 +1848,12 @@ def main():
             alerts = defer_boot_alerts(session, alerts)
         else:
             alerts.extend(repeated_restart_alerts(state, alerts, now.timestamp()))
+        alerts, routine = separate_test_events(alerts)
+        if routine:
+            publish("activity", f"測試容器活動 {now:%Y-%m-%d %H:%M}", routine, state)
         if alerts:
-            publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state)
+            publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state,
+                    brief=alert_brief(alerts, current, now))
         if session and boot["uptime"] >= GRACE_SECONDS:
             lines, faults = boot_health_report(session, state, current)
             publish("boot", f"🔄 主機開機健康報告｜{now:%Y-%m-%d %H:%M}", lines, state)
@@ -1698,7 +1868,11 @@ def main():
                 now.hour >= int(os.getenv("REPORT_HOUR", "9")) and state.get("report_date") != str(now.date())
             )
         ):
-            active = [*state.get("metric_active", []), *state.get("overdue_backups", {}).values()]
+            active = [*state.get("metric_active", []),
+                      *(f"{service} {reason}" for service, reason in state.get("overdue_backups", {}).items()),
+                      *(f"採集異常｜{name}" for name in state.get("health_errors", {}))]
+            if state.get("dictionary_issues"):
+                active.append("學習字典工作待確認")
             active.extend(f"服務探測失敗 {name}" for name, failures in state.get("probe_failures", {}).items() if failures >= 3)
             draft_future = executor.submit(prepare_report, current, now, active)
         if draft_future is not None and draft_future.done():
@@ -1713,7 +1887,10 @@ def main():
             draft_future = None
         if draft := state.get("daily_draft"):
             if (lines := finish_report(draft)) is not None:
-                publish("daily", draft["title"], lines, state)
+                brief = draft.get("brief")
+                if brief and lines[0] == "✨ AI 摘要":
+                    brief += "\nAI 重點｜" + lines[1].removeprefix("• ")
+                publish("daily", draft["title"], lines, state, brief=brief)
                 state["report_date"] = draft["date"]
                 state.pop("daily_draft")
         state_save(state)
