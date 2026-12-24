@@ -153,6 +153,21 @@ def routine_services():
     ).split(",") if name.strip()}
 
 
+class Alert(str):
+    """Keep notification text compatible with reports while routing by event identity."""
+
+    def __new__(cls, text, kind, service="", *, analyze=False, boot_group=None):
+        alert = super().__new__(cls, text)
+        alert.kind = kind
+        alert.service = service
+        alert.analyze = analyze
+        alert.boot_group = boot_group
+        return alert
+
+    def __getnewargs_ex__(self):
+        return (str(self), self.kind, self.service), {"analyze": self.analyze, "boot_group": self.boot_group}
+
+
 def routine_summary(current):
     lines = []
     for service in sorted(routine_services()):
@@ -317,12 +332,16 @@ def repeated_restart_alerts(state, alerts, now):
     history = {name: stamps for name, stamps in history.items() if stamps}
     repeated = []
     for alert in alerts:
-        if alert.startswith("容器重新啟動 "):
+        if isinstance(alert, Alert) and alert.kind == "restart":
+            name = alert.service
+        elif not isinstance(alert, Alert) and alert.startswith("容器重新啟動 "):
             name = alert.removeprefix("容器重新啟動 ")
-            stamps = history.setdefault(name, [])
-            stamps.append(now)
-            if len(stamps) == 2:
-                repeated.append(f"容器反覆重啟 {name}")
+        else:
+            continue
+        stamps = history.setdefault(name, [])
+        stamps.append(now)
+        if len(stamps) == 2:
+            repeated.append(Alert(f"容器反覆重啟 {name}", "repeated_restart", name, analyze=True))
     state["restart_history"] = history
     return repeated
 
@@ -348,28 +367,28 @@ def check_inventory(current, previous):
             if old is None and not routine and not deployment:
                 alerts.append(f"新增容器 {name} ({container['state']})")
             elif old and not routine_transition and not backup and not deployment and (old["state"] != container["state"] or old["ports"] != container["ports"]):
-                alerts.append(f"容器狀態或 Port 異動 {name} ({container['state']})")
+                alerts.append(Alert(f"容器狀態或 Port 異動 {name} ({container['state']})", "state", name, analyze=False))
             if old and old.get("started") and container.get("started") != old["started"] and container["state"] == "running":
                 if not backup and not deployment and not (routine_transition and old["state"] == "created"):
-                    alerts.append(f"容器重新啟動 {name}")
+                    alerts.append(Alert(f"容器重新啟動 {name}", "restart", name, analyze=False))
             if old and container.get("id") == old.get("id") and container.get("restarts", 0) - old.get("restarts", 0) >= 2:
-                alerts.append(f"容器反覆重啟 {name}")
+                alerts.append(Alert(f"容器反覆重啟 {name}", "repeated_restart", name, analyze=True))
             if container.get("oom") and (not old or not old.get("oom")):
-                alerts.append(f"容器 OOM {name}")
+                alerts.append(Alert(f"容器 OOM {name}", "container_oom", name, analyze=True))
             if (container.get("state") == "exited" and container.get("exit_code", 0) not in {0, 130, 143}
                     and (not old or old.get("state") != "exited" or old.get("exit_code") != container.get("exit_code"))):
-                alerts.append(f"容器異常退出 {name} (exit={container['exit_code']})")
+                alerts.append(Alert(f"容器異常退出 {name} (exit={container['exit_code']})", "exit", name, analyze=True))
             # Recheck across snapshots even if the health value did not change.
             deferred = old and backup_stop(name, old, previous)
             still_stopped = (deferred and old["id"] == container.get("id")
                              and old.get("restarts") == container.get("restarts")
                              and backup_stop(name, container, current))
             if deferred and container["state"] == "exited" and not still_stopped:
-                alerts.append(f"課輔備份後容器未恢復 {name}")
+                alerts.append(Alert(f"課輔備份後容器未恢復 {name}", "backup_restore", name, analyze=True))
             planned_stop = container["state"] == "exited" and (backup or still_stopped)
             if (container.get("health") == "unhealthy" and not planned_stop
                     and (not old or old.get("health") != "unhealthy" or deferred)):
-                alerts.append(f"容器健康檢查失敗 {name}")
+                alerts.append(Alert(f"容器健康檢查失敗 {name}", "health", name, analyze=True))
         for name in previous["containers"].keys() - current["containers"].keys():
             if not routine_transient_container(previous["containers"][name]) and not deployment_transition(previous["containers"][name], None, current, previous) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
                 alerts.append(f"容器移除 {name}")
@@ -382,9 +401,9 @@ def check_inventory(current, previous):
         for event in current.get("container_fault_events", []):
             if event["key"] not in seen_faults:
                 if event["action"] == "oom":
-                    alerts.append(f"容器 OOM {event['name']}")
+                    alerts.append(Alert(f"容器 OOM {event['name']}", "container_oom", event['name'], analyze=True))
                 elif event["action"] == "die":
-                    alerts.append(f"容器異常退出 {event['name']} (exit={event['exit_code']})")
+                    alerts.append(Alert(f"容器異常退出 {event['name']} (exit={event['exit_code']})", "exit", event['name'], analyze=True))
         for name in current["hashes"].keys() | previous["hashes"].keys():
             if current.get("inventory_schema", 1) != previous.get("inventory_schema", 1) and name not in previous["hashes"]:
                 continue
@@ -514,7 +533,12 @@ def defer_boot_alerts(session, alerts):
     immediate = []
     for alert in alerts:
         kind = None
-        if alert.startswith(("啟動 systemd 服務：", "停止 systemd 服務：", "systemd 服務失敗 ")):
+        if isinstance(alert, Alert):
+            kind = alert.boot_group
+            if (alert.kind in {"state", "restart", "repeated_restart", "exit", "health"}
+                    and (alert.service in session["known"] or is_test_service(alert.service))):
+                kind = "既有容器開機恢復"
+        elif alert.startswith(("啟動 systemd 服務：", "停止 systemd 服務：", "systemd 服務失敗 ")):
             kind = "systemd 啟停與初始化"
         elif alert.startswith(("監控採集異常：", "監控採集目標離線", "主機指標採集失敗",
                                "RAPL 資料缺失", "根磁碟指標缺失", "AI 用量採集資料過期", "容器資源資料過期",
@@ -903,6 +927,10 @@ def incident_enabled():
 def incident_triggers(alerts):
     result = {}
     for alert in alerts:
+        if isinstance(alert, Alert):
+            if alert.analyze and not is_test_service(alert.service):
+                result[f"{alert.kind}:{alert.service}"] = redact(alert, 160)
+            continue
         if prefix := next((part for part in INCIDENT_PREFIXES if alert.startswith(part)), None):
             if prefix.endswith(" ") and is_test_service(alert[len(prefix):]):
                 continue
@@ -927,6 +955,9 @@ def reserve_incident(state, alerts, now):
         return
     job_id = "incident-" + now.strftime("%Y%m%d-%H%M%S-%f")
     jobs[job_id] = {"id": job_id, "created": created, "alerts": list(triggers.values()), "requested": False}
+    jobs[job_id]["services"] = sorted({alert.service for alert in alerts if isinstance(alert, Alert)
+                                       and alert.service and not alert.kind.startswith("deployment_")
+                                       and f"{alert.kind}:{alert.service}" in triggers})
     history.append({"time": created, "keys": list(triggers)})
 
 
