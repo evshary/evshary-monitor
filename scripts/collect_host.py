@@ -84,6 +84,48 @@ def backup_runs():
         return []
 
 
+def deployment_runs():
+    records = []
+    for path in (ROOT / "runtime/deployments").glob("*.json"):
+        try:
+            if path.stat().st_size > 256 * 1024:
+                continue
+            row = json.loads(path.read_text())
+            if (row["start"] >= time.time() - 86400 and row["status"] in {"running", "success", "failed"}
+                    and isinstance(row["before"], dict) and isinstance(row.get("after", {}), dict)):
+                records.append(row)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return records
+
+
+def container_fault_events():
+    now = time.time_ns()
+    cutoff = now - 86400 * 10**9
+    try:
+        previous = json.loads(OUTPUT.read_text())
+    except (OSError, ValueError):
+        previous = {}
+    events = {row["key"]: row for row in previous.get("container_fault_events", []) if row["time"] >= cutoff}
+    since = max(cutoff // 10**9, min(now // 10**9 - 300, int(previous.get("time", now // 10**9)) - 120))
+    output = run("docker", "events", "--since", str(since), "--until", str(now // 10**9),
+                 "--filter", "type=container", "--filter", "event=die", "--filter", "event=oom", "--format", "{{json .}}")
+    for line in output.splitlines():
+        record = json.loads(line)
+        actor = record["Actor"]
+        attrs = actor["Attributes"]
+        name = attrs.get("name", "")
+        action = record["Action"]
+        if (not name or name.startswith("evshary-monitor-") or news_worker(name, attrs) or backup_stream(name, attrs)
+                or action == "die" and (not str(attrs.get("exitCode", "")).isdigit() or attrs.get("exitCode") in {"0", "130", "143"})):
+            continue
+        timestamp = record["timeNano"]
+        key = f"{actor['ID']}:{action}:{timestamp}"
+        events[key] = {"key": key, "id": actor["ID"], "name": name, "action": action, "time": timestamp,
+                       "exit_code": attrs.get("exitCode")}
+    return sorted(events.values(), key=lambda row: row["time"])
+
+
 def news_events():
     now = time.time_ns()
     cutoff = now - 86400 * 10**9
@@ -137,11 +179,14 @@ def collect():
             labels = dict(part.split("=", 1) for part in item.get("Labels", "").split(",") if "=" in part)
             containers[item["Names"]] = {"state": item["State"], "status": item["Status"],
                                          "ports": item["Ports"], "news_worker": news_worker(item["Names"], labels),
-                                         "backup_stream": backup_stream(item["Names"], labels)}
+                                         "backup_stream": backup_stream(item["Names"], labels),
+                                         "project": labels.get("com.docker.compose.project"),
+                                         "service": labels.get("com.docker.compose.service"),
+                                         "oneoff": labels.get("com.docker.compose.oneoff", "").lower() == "true"}
     if container_ids:
         inspect = subprocess.run(
             ["docker", "inspect", "--format",
-             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}} {{.HostConfig.AutoRemove}} {{.State.ExitCode}} {{json .State.FinishedAt}} {{.State.OOMKilled}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.NetworkMode}}',
+             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}} {{.HostConfig.AutoRemove}} {{.State.ExitCode}} {{json .State.FinishedAt}} {{.State.OOMKilled}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.NetworkMode}} {{json .Created}}',
              *container_ids],
             text=True, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if inspect.returncode and "No such" not in inspect.stderr:
@@ -150,10 +195,10 @@ def collect():
             raise RuntimeError("Docker inspect template failed")
         checked = {}
         for line in inspect.stdout.splitlines():
-            container_id, name, started, restarts, health, auto_remove, exit_code, finished, oom, log_driver, network = line.split()
+            container_id, name, started, restarts, health, auto_remove, exit_code, finished, oom, log_driver, network, created = line.split()
             container = containers.get(container_ids.get(container_id))
             if container is not None:
-                container.update(id=container_id, started=json.loads(started), finished=json.loads(finished),
+                container.update(id=container_id, created=json.loads(created), started=json.loads(started), finished=json.loads(finished),
                                  restarts=int(restarts), health=health, exit_code=int(exit_code), oom=oom == "true")
                 container["news_worker"] = container["news_worker"] and auto_remove == "true"
                 container["backup_stream"] = (container["backup_stream"] and auto_remove == "true"
@@ -190,7 +235,8 @@ def collect():
     except subprocess.SubprocessError:
         pending_updates = security_updates = None
     result = {"inventory_schema": 2, "time": time.time(), "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
-              "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": backup_runs(),
+              "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": backup_runs(), "deployment_runs": deployment_runs(),
+              "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:
         alerts = run("docker", "exec", "evshary-monitor-crowdsec-1", "cscli",

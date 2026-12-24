@@ -168,6 +168,10 @@ def routine_summary(current):
     lines.append(f"  新聞下載容器：建立 {events['create']} 次，移除 {events['destroy']} 次")
     backup = Counter(run["status"] for run in current.get("backup_runs", []))
     lines.append(f"  課輔備份：完成 {backup['success']} 次，失敗 {backup['failed']} 次，進行中 {backup['running']} 次")
+    deployments = Counter((run["project"], run["status"]) for run in current.get("deployment_runs", []))
+    for project in sorted({project for project, _ in deployments}):
+        label = "測試部署" if is_test_service(project) else "部署"
+        lines.append(f"  {label} {project}：完成 {deployments[project, 'success']} 次，失敗 {deployments[project, 'failed']} 次，進行中 {deployments[project, 'running']} 次")
     return lines
 
 
@@ -229,6 +233,83 @@ def backup_alerts(current, previous):
     return alerts
 
 
+DEPLOYMENT_MAX_SECONDS = 1800
+
+
+def deployment_transition(old, container, current, previous):
+    row = container or old
+    if not row or not row.get("project") or row.get("oneoff"):
+        return False
+    if container and (container.get("oom") or container.get("exit_code", 0) not in {0, 130, 143}
+                      or container.get("health") == "unhealthy"
+                      or container.get("state") not in {"created", "running", "exited"}):
+        return False
+    for run in current.get("deployment_runs", []):
+        begin = run["start"]
+        end = run.get("end", current.get("time", time.time()))
+        if (run["project"] != row["project"] or run["status"] not in {"running", "success"}
+                or not begin <= end <= begin + DEPLOYMENT_MAX_SECONDS
+                or end < (previous or {}).get("time", 0) or begin > current.get("time", time.time())
+                or run.get("services") and row.get("service") not in run["services"]):
+            continue
+        before, after = run.get("before", {}), run.get("after", {})
+        old_id = old.get("id") if old else None
+        new_id = container.get("id") if container else None
+        if not container:
+            if old_id in before and (run["status"] == "running" or old_id not in after):
+                return True
+            continue
+        if old and old.get("id") == new_id and old.get("restarts", 0) != container.get("restarts", 0):
+            continue
+        if not old and new_id in before and run["status"] == "running":
+            # Compose can temporarily rename an existing container during recreation.
+            return True
+        if run["status"] == "success":
+            target = after.get(new_id)
+            prior = before.get(new_id, {})
+            changed = target is not None and (not prior or prior.get("started") != target.get("started") or prior.get("state") != target.get("state"))
+            if changed and target.get("started") == container.get("started") and target.get("state") == container.get("state"):
+                if old_id is None or old_id in before or old_id in after:
+                    return True
+            continue
+        if (new_id in before and begin <= docker_time(container.get("finished")) <= end
+                or begin <= docker_time(container.get("created")) <= end
+                or begin <= docker_time(container.get("started")) <= end):
+            if not old or old_id in before or begin <= docker_time(old.get("created")) <= end:
+                return True
+    return False
+
+
+def deployment_alerts(current, previous):
+    alerts = []
+    old_runs = {run["id"]: run for run in (previous or {}).get("deployment_runs", [])}
+    now = current.get("time", time.time())
+    for run in current.get("deployment_runs", []):
+        old = old_runs.get(run["id"], {})
+        if run["status"] == "failed" and old.get("status") != "failed":
+            alerts.append(f"部署失敗 {run['project']}")
+        if run["status"] == "running" and now - run["start"] > DEPLOYMENT_MAX_SECONDS:
+            if old.get("status") != "running" or (previous or {}).get("time", 0) - run["start"] <= DEPLOYMENT_MAX_SECONDS:
+                alerts.append(f"部署超過 30 分鐘尚未完成 {run['project']}")
+    return alerts
+
+
+def repeated_restart_alerts(state, alerts, now):
+    history = {name: [stamp for stamp in stamps if now - stamp < 600]
+               for name, stamps in state.get("restart_history", {}).items()}
+    history = {name: stamps for name, stamps in history.items() if stamps}
+    repeated = []
+    for alert in alerts:
+        if alert.startswith("容器重新啟動 "):
+            name = alert.removeprefix("容器重新啟動 ")
+            stamps = history.setdefault(name, [])
+            stamps.append(now)
+            if len(stamps) == 2:
+                repeated.append(f"容器反覆重啟 {name}")
+    state["restart_history"] = history
+    return repeated
+
+
 def check_inventory(current, previous):
     alerts = []
     if previous:
@@ -246,23 +327,38 @@ def check_inventory(current, previous):
             routine = routine_transient_container(container)
             routine_transition = old is not None and routine_transient_container(old) and routine
             backup = backup_transition(name, old, container, current)
-            if old is None and not routine:
+            deployment = deployment_transition(old, container, current, previous)
+            if old is None and not routine and not deployment:
                 alerts.append(f"新增容器 {name} ({container['state']})")
-            elif old and not routine_transition and not backup and (old["state"] != container["state"] or old["ports"] != container["ports"]):
+            elif old and not routine_transition and not backup and not deployment and (old["state"] != container["state"] or old["ports"] != container["ports"]):
                 alerts.append(f"容器狀態或 Port 異動 {name} ({container['state']})")
             if old and old.get("started") and container.get("started") != old["started"] and container["state"] == "running":
-                if not backup and not (routine_transition and old["state"] == "created"):
+                if not backup and not deployment and not (routine_transition and old["state"] == "created"):
                     alerts.append(f"容器重新啟動 {name}")
+            if old and container.get("id") == old.get("id") and container.get("restarts", 0) - old.get("restarts", 0) >= 2:
+                alerts.append(f"容器反覆重啟 {name}")
+            if container.get("oom") and (not old or not old.get("oom")):
+                alerts.append(f"容器 OOM {name}")
+            if (container.get("state") == "exited" and container.get("exit_code", 0) not in {0, 130, 143}
+                    and (not old or old.get("state") != "exited" or old.get("exit_code") != container.get("exit_code"))):
+                alerts.append(f"容器異常退出 {name} (exit={container['exit_code']})")
             if container.get("health") == "unhealthy" and (not old or old.get("health") != "unhealthy"):
                 alerts.append(f"容器健康檢查失敗 {name}")
         for name in previous["containers"].keys() - current["containers"].keys():
-            if not routine_transient_container(previous["containers"][name]) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
+            if not routine_transient_container(previous["containers"][name]) and not deployment_transition(previous["containers"][name], None, current, previous) and not re.match(r"^[a-f0-9]+_evshary-monitor-", name):
                 alerts.append(f"容器移除 {name}")
         seen = {event["key"] for event in previous.get("news_events", [])}
         for event in current.get("news_events", []):
             if event["key"] not in seen and (event["action"] in {"oom", "restart"}
                     or event["action"] == "die" and event["exit_code"] != "0"):
                 alerts.append(f"新聞下載容器異常 {event['name']} ({event['action']}, exit={event['exit_code']})")
+        seen_faults = {event["key"] for event in previous.get("container_fault_events", [])}
+        for event in current.get("container_fault_events", []):
+            if event["key"] not in seen_faults:
+                if event["action"] == "oom":
+                    alerts.append(f"容器 OOM {event['name']}")
+                elif event["action"] == "die":
+                    alerts.append(f"容器異常退出 {event['name']} (exit={event['exit_code']})")
         for name in current["hashes"].keys() | previous["hashes"].keys():
             if current.get("inventory_schema", 1) != previous.get("inventory_schema", 1) and name not in previous["hashes"]:
                 continue
@@ -271,7 +367,8 @@ def check_inventory(current, previous):
         for name in set(current["failed"]) - set(previous["failed"]):
             alerts.append(f"systemd 服務失敗 {name}")
     alerts.extend(backup_alerts(current, previous or {}))
-    return alerts
+    alerts.extend(deployment_alerts(current, previous or {}))
+    return list(dict.fromkeys(alerts))
 
 
 SSH = '{source="journal",service=~"ssh.service|sshd.service|sshd"}'
@@ -627,7 +724,8 @@ def error_section(categories, current):
 
 
 INCIDENT_PREFIXES = (
-    "Docker 錯誤突增", "Ubuntu OOM 記錄", "容器重新啟動 ", "容器健康檢查失敗 ",
+    "Docker 錯誤突增", "Ubuntu OOM 記錄", "容器反覆重啟 ", "容器異常退出 ", "容器 OOM ", "容器健康檢查失敗 ",
+    "部署失敗 ", "部署超過 30 分鐘尚未完成 ",
     "systemd 服務失敗 ", "CPU 溫度超過", "CPU 使用率持續偏高", "RAM 使用率超過",
     "根磁碟使用率超過", "監控採集目標離線", "5 分鐘未收到 Ubuntu 採集心跳",
     "課輔備份或服務恢復失敗", "課輔備份超過", "課輔自動備份或監控紀錄失敗",
@@ -748,6 +846,17 @@ def incident_evidence(job, snapshot):
             facts["events"].extend(sample(selector, pattern))
         except Exception:
             facts["unavailable"].append(label)
+    facts["docker_faults"] = [{"service": incident_service(event["name"]), "action": event["action"],
+                               "exit_code": event.get("exit_code"),
+                               "time": dt.datetime.fromtimestamp(event["time"] / 1e9, TZ).strftime("%H:%M:%S")}
+                              for event in (snapshot or {}).get("container_fault_events", [])
+                              if begin <= event["time"] / 1e9 <= end][-30:]
+    facts["deployments"] = [{"project": incident_service(run["project"]), "status": run["status"],
+                              "start": dt.datetime.fromtimestamp(run["start"], TZ).strftime("%H:%M:%S"),
+                              "end": dt.datetime.fromtimestamp(run["end"], TZ).strftime("%H:%M:%S") if run.get("end") else None,
+                              "exit_code": run.get("exit_code")}
+                             for run in (snapshot or {}).get("deployment_runs", [])
+                             if run["start"] <= end and run.get("end", end) >= begin][-10:]
     active_services = {entry["service"] for entry in facts["error_counts"]}
     for name, row in (snapshot or {}).get("containers", {}).items():
         if name in active_services or any(name in alert for alert in job["alerts"]) or row.get("health") == "unhealthy":
@@ -1086,6 +1195,7 @@ def main():
         alerts.extend(check("Ubuntu 日誌心跳", heartbeat) or [])
         # Restore the shared error map; check snapshots may contain a stale copy.
         state["health_errors"] = errors
+        alerts.extend(repeated_restart_alerts(state, alerts, now.timestamp()))
         if alerts:
             publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state)
             reserve_incident(state, alerts, now)

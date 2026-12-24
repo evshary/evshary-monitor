@@ -92,6 +92,23 @@ Dashboard 與每日報告；每日摘要以 `daily-summary` 記錄。
 容器 ID 辨識正常停啟，列入每日報告。未授權時窗、備份失敗、超過 15 分鐘未完成，
 以及非零退出、OOM、健康檢查失敗等仍即時告警。
 
+## 部署活動與容器重啟
+
+部署包裝工具自動記錄 Compose 專案、部署開始／結束、前後容器 ID、啟動時間及健康狀態。
+目前 `evshary-services` 的 `just up-prod`、課輔 `just up`／`just restart` 和
+`just dev-up` 等開發 Compose 啟動入口會在同一主機上使用此工具。沒有監控專案時仍可照常部署。
+直接執行 Compose 時，在容器專案目錄使用下列命令（可用 `--service` 指定受影響服務）：
+
+```sh
+python3 ../evshary-monitor/scripts/track_deploy.py --project evshary-services --service news -- \
+  docker compose --env-file .env.production up -d --build --wait news
+```
+
+只有時間及容器身分與部署紀錄相符的正常停啟／重建列入每日報告。部署失敗、超過
+30 分鐘、OOM、異常退出或健康檢查失敗仍即時告警。未記錄的單次重啟會通知但省略
+AI 分析；同一容器 10 分鐘內反覆重啟兩次或 Docker 提供故障證據才觸發分析。
+部署紀錄保存在私有的 `runtime/deployments/`，不記錄指令內容或憑證。
+
 ## AI Token 用量
 
 Grafana 的 [AI Token 用量](http://127.0.0.1:3010/d/evshary-ai-usage) Dashboard

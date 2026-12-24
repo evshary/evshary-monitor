@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import docker_reader
 import collect_host
 import collect_ai_usage
+import track_deploy
 import reporter
 import summarize_report
 
@@ -243,6 +244,52 @@ class MonitoringRegressionTests(unittest.TestCase):
                 self.assertEqual(publish.call_args.args[0], "analysis")
                 self.assertIn("15 Tokens", "\n".join(publish.call_args.args[2]))
                 self.assertEqual(state["incident_jobs"], {})
+
+    def test_deployment_suppresses_only_confirmed_container_transitions(self):
+        start = 2_000_000_000
+        stamp = lambda value: reporter.dt.datetime.fromtimestamp(value, reporter.dt.timezone.utc).isoformat()
+        name = "evshary-services-news-1"
+        old_id, new_id = "a" * 64, "b" * 64
+        old = {"id": old_id, "project": "evshary-services", "service": "news", "state": "running", "health": "healthy",
+               "ports": "", "started": stamp(start-500), "created": stamp(start-600), "restarts": 0, "exit_code": 0}
+        new = {**old, "id": new_id, "created": stamp(start+1), "started": stamp(start+2)}
+        base = {"ports": [], "services": [], "failed": [], "hashes": {}, "time": start-10, "containers": {name: old}}
+        record = {"id": "deploy", "project": "evshary-services", "services": ["news"], "start": start,
+                  "end": start+5, "status": "success", "before": {old_id: old}, "after": {new_id: new}}
+        after = {**base, "time": start+10, "containers": {name: new}, "deployment_runs": [record]}
+        self.assertEqual(reporter.check_inventory(after, base), [])
+        self.assertTrue(reporter.check_inventory({**after, "deployment_runs": []}, base))
+        self.assertTrue(reporter.check_inventory({**after, "containers": {name: {**new, "started": stamp(start+20)}}}, base))
+        self.assertTrue(reporter.check_inventory({**after, "containers": {name: {**new, "health": "unhealthy"}}}, base))
+        self.assertTrue(reporter.check_inventory({**after, "deployment_runs": [{**record, "status": "failed"}]}, base))
+        active = {**record, "status": "running"}; active.pop("end"); active.pop("after")
+        self.assertEqual(reporter.check_inventory({**after, "deployment_runs": [active]}, base), [])
+
+    def test_unexplained_restart_alert_does_not_spend_ai_tokens(self):
+        ordinary = "容器重新啟動 tutoring-web-1"
+        self.assertFalse(reporter.incident_triggers([ordinary]))
+        state = {}
+        self.assertEqual(reporter.repeated_restart_alerts(state, [ordinary], 1000), [])
+        repeated = reporter.repeated_restart_alerts(state, [ordinary], 1100)
+        self.assertEqual(repeated, ["容器反覆重啟 tutoring-web-1"])
+        self.assertTrue(reporter.incident_triggers(repeated))
+        self.assertTrue(reporter.incident_triggers(["容器異常退出 tutoring-web-1 (exit=1)"]))
+        self.assertTrue(reporter.incident_triggers(["容器 OOM tutoring-web-1"]))
+
+    def test_deploy_wrapper_records_result_and_health(self):
+        before = {"old": {"service": "news", "state": "running", "health": "healthy", "started": "old", "exit_code": 0, "oom": False, "restarts": 0}}
+        after = {"new": {**before["old"], "started": "new"}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            with patch.object(track_deploy, "DIRECTORY", path), patch.object(track_deploy, "snapshot", side_effect=[before, after]), patch.object(track_deploy.subprocess, "call", return_value=0):
+                self.assertEqual(track_deploy.deploy("evshary-services", ["news"], ["synthetic"]), 0)
+            record = json.loads(next(path.glob("*.json")).read_text())
+            self.assertEqual(record["status"], "success")
+            self.assertEqual(record["before"], before)
+            self.assertEqual(record["after"], after)
+            with patch.object(track_deploy, "DIRECTORY", path), patch.object(track_deploy, "snapshot", side_effect=[before, after]), patch.object(track_deploy.subprocess, "call", return_value=1):
+                self.assertEqual(track_deploy.deploy("evshary-services", ["news"], ["synthetic"]), 1)
+            self.assertEqual({json.loads(p.read_text())["status"] for p in path.glob("*.json")}, {"success", "failed"})
 
     def test_log_cursor_survives_repeated_queries(self):
         state = {}
