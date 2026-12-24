@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import time
 
+from boot_state import read_boot
+
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "runtime/inventory/host.json"
 
@@ -170,10 +172,13 @@ def collect():
         "systemctl", "--user", "list-units", "--type=service", "--state=failed",
         "--plain", "--no-legend", "--no-pager").splitlines() if line.strip()]
     containers = {}
+    monitor_containers = {}
     container_ids = {}
     for line in run("docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}").splitlines():
         item = json.loads(line)
         monitor_project = "com.docker.compose.project=evshary-monitor" in item.get("Labels", "").split(",")
+        if monitor_project:
+            monitor_containers[item["Names"]] = item["State"]
         if not monitor_project and not item["Names"].startswith("evshary-monitor-"):
             container_ids[item["ID"]] = item["Names"]
             labels = dict(part.split("=", 1) for part in item.get("Labels", "").split(",") if "=" in part)
@@ -186,7 +191,7 @@ def collect():
     if container_ids:
         inspect = subprocess.run(
             ["docker", "inspect", "--format",
-             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}} {{.HostConfig.AutoRemove}} {{.State.ExitCode}} {{json .State.FinishedAt}} {{.State.OOMKilled}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.NetworkMode}} {{json .Created}}',
+             '{{.Id}} {{json .Name}} {{json .State.StartedAt}} {{.RestartCount}} {{with index .State "Health"}}{{.Status}}{{else}}none{{end}} {{.HostConfig.AutoRemove}} {{.State.ExitCode}} {{json .State.FinishedAt}} {{.State.OOMKilled}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.NetworkMode}} {{json .Created}} {{json .HostConfig.RestartPolicy.Name}}',
              *container_ids],
             text=True, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if inspect.returncode and "No such" not in inspect.stderr:
@@ -195,10 +200,11 @@ def collect():
             raise RuntimeError("Docker inspect template failed")
         checked = {}
         for line in inspect.stdout.splitlines():
-            container_id, name, started, restarts, health, auto_remove, exit_code, finished, oom, log_driver, network, created = line.split()
+            container_id, name, started, restarts, health, auto_remove, exit_code, finished, oom, log_driver, network, created, restart_policy = line.split()
             container = containers.get(container_ids.get(container_id))
             if container is not None:
                 container.update(id=container_id, created=json.loads(created), started=json.loads(started), finished=json.loads(finished),
+                                 restart_policy=json.loads(restart_policy),
                                  restarts=int(restarts), health=health, exit_code=int(exit_code), oom=oom == "true")
                 container["news_worker"] = container["news_worker"] and auto_remove == "true"
                 container["backup_stream"] = (container["backup_stream"] and auto_remove == "true"
@@ -234,7 +240,7 @@ def collect():
         security_updates = sum("[upgradable from:" in line and re.search(r"/[^ ]*-security", line) is not None for line in upgrades)
     except subprocess.SubprocessError:
         pending_updates = security_updates = None
-    result = {"inventory_schema": 2, "time": time.time(), "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
+    result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": backup_runs(), "deployment_runs": deployment_runs(),
               "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}

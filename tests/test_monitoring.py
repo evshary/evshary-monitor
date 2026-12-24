@@ -1,6 +1,7 @@
 import io
 import json
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ import docker_reader
 import collect_host
 import collect_ai_usage
 import track_deploy
+import watchdog
 import reporter
 import summarize_report
 
@@ -290,6 +292,52 @@ class MonitoringRegressionTests(unittest.TestCase):
             with patch.object(track_deploy, "DIRECTORY", path), patch.object(track_deploy, "snapshot", side_effect=[before, after]), patch.object(track_deploy.subprocess, "call", return_value=1):
                 self.assertEqual(track_deploy.deploy("evshary-services", ["news"], ["synthetic"]), 1)
             self.assertEqual({json.loads(p.read_text())["status"] for p in path.glob("*.json")}, {"success", "failed"})
+
+    def test_boot_grace_groups_expected_startup_but_preserves_security(self):
+        state = {"boot_id": "previous", "inventory": {"containers": {
+            "tutoring-web-1": {"state": "running", "restart_policy": "unless-stopped"},
+            "baserow-1": {"state": "running", "restart_policy": "unless-stopped"},
+            "evshary-services-e2e-study-1": {"state": "running", "restart_policy": "no"}},
+            "ports": ["[fe80::1]%vethabcd:6444"], "monitor_containers": {}}}
+        boot = {"id": "current", "started": 1000, "uptime": 60}
+        session = reporter.begin_boot(state, boot)
+        self.assertEqual(set(session["expected"]), {"tutoring-web-1", "baserow-1"})
+        alerts = ["容器重新啟動 tutoring-web-1", "容器狀態或 Port 異動 baserow-1 (exited)",
+                  "容器異常退出 evshary-services-e2e-study-1 (exit=137)", "監控採集異常：日誌 (URLError)",
+                  "SSH 登入成功，來源未知", "重要設定異動 /etc/passwd", "新增 TCP 監聽：[fe80::2]%veth1234:6444, 0.0.0.0:9999"]
+        self.assertEqual(reporter.defer_boot_alerts(session, alerts), ["SSH 登入成功，來源未知", "重要設定異動 /etc/passwd", "新增 TCP 監聽：0.0.0.0:9999"])
+        current = {"containers": {"tutoring-web-1": {"state": "running", "health": "healthy"},
+                                 "baserow-1": {"state": "exited"}}, "monitor_containers": {name: "running" for name in session["expected_monitor"]},
+                   "auditd": True, "crowdsec": [], "failed": []}
+        lines, faults = reporter.boot_health_report(session, state, current)
+        self.assertTrue(any("1/2" in line for line in lines)); self.assertEqual(faults, ["開機後容器未恢復 baserow-1 (exited)"])
+        self.assertTrue(reporter.incident_triggers(faults))
+        self.assertIs(reporter.begin_boot(state, {**boot, "uptime": 200}), session)
+        state.pop("boot_session")
+        self.assertIsNone(reporter.begin_boot(state, {**boot, "uptime": 400}))
+        self.assertIsNone(reporter.begin_boot({}, {**boot, "uptime": 600}))
+
+    def test_boot_audit_rules_only_approved_startup_config_events(self):
+        state = {"boot_started": 1000}
+        msg = 'type=CONFIG_CHANGE msg=audit(1004.000:42): auid=4294967295 ses=4294967295 op=add_rule key="evshary_identity" res=1'
+        as_log = lambda value: json.dumps({"message": value})
+        self.assertTrue(reporter.boot_rule_reload(1004*10**9, as_log(msg), state))
+        self.assertFalse(reporter.boot_rule_reload(1200*10**9, as_log(msg), state))
+        self.assertFalse(reporter.boot_rule_reload(1004*10**9, as_log(msg.replace("add_rule", "remove_rule")), state))
+        self.assertFalse(reporter.boot_rule_reload(1004*10**9, as_log(msg.replace("4294967295", "1000")), state))
+
+    def test_baserow_boot_retry_only_exact_bind_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); monitor_root = root / 'monitor'; monitor_root.mkdir()
+            compose = root / 'video/catalog/compose.yml'; compose.parent.mkdir(parents=True); compose.write_text('synthetic')
+            failed = subprocess.CompletedProcess([], 0, stdout='exited|unless-stopped|failed to bind host port 100.101.102.2:8090/tcp: cannot assign requested address')
+            success = subprocess.CompletedProcess([], 0)
+            with patch.object(watchdog, 'ROOT', monitor_root), patch.object(watchdog.subprocess, 'run', side_effect=[failed, success]) as run, patch.object(watchdog.subprocess, 'check_output', return_value='[{"addr_info":[{"local":"100.101.102.2"}]}]'), patch('builtins.print'):
+                watchdog.recover_boot_baserow()
+                cmd = run.call_args_list[1].args[0]
+                self.assertIn('--force-recreate', cmd); self.assertIn('--no-deps', cmd); self.assertEqual(cmd[-1], 'baserow')
+            with patch.object(watchdog, 'ROOT', monitor_root), patch.object(watchdog.subprocess, 'run', return_value=subprocess.CompletedProcess([],0,stdout='exited|unless-stopped|')) as run:
+                watchdog.recover_boot_baserow(); self.assertEqual(run.call_count,1)
 
     def test_log_cursor_survives_repeated_queries(self):
         state = {}

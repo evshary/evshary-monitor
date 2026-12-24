@@ -159,6 +159,7 @@ services:
       POWER_ALERT_WATTS: "${POWER_ALERT_WATTS:-}"
     volumes:
       - ./scripts/reporter.py:/app/reporter.py:ro
+      - ./scripts/boot_state.py:/app/boot_state.py:ro
       - ./runtime/inventory:/inventory:ro
       - ./runtime/reports:/reports
       - ./runtime/ai/requests:/ai/requests

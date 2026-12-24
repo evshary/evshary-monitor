@@ -6,6 +6,8 @@ import subprocess
 import time
 from urllib.request import Request, urlopen
 
+from boot_state import GRACE_SECONDS, read_boot
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "runtime"
 STATE = RUNTIME / "watchdog.json"
@@ -69,6 +71,34 @@ def send(cfg, message):
         return bool(json.load(response).get("ok"))
 
 
+def recover_boot_baserow():
+    """Retry the specific Tailscale bind failure Docker cannot recover itself."""
+    container = "tzuchi-video-catalog-baserow-1"
+    project = ROOT.parent / "video/catalog"
+    compose = project / "compose.yml"
+    if not compose.is_file():
+        return
+    try:
+        result = subprocess.run(["docker", "inspect", "--format", "{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Error}}",
+                                 container], capture_output=True, text=True, timeout=5)
+        if result.returncode:
+            return
+        status, policy, error = result.stdout.strip().split("|", 2)
+        if (status != "exited" or policy != "unless-stopped" or "100.101.102.2:8090/tcp" not in error
+                or "cannot assign requested address" not in error):
+            return
+        interfaces = subprocess.check_output(["ip", "-j", "address", "show", "dev", "tailscale0"], text=True, timeout=5)
+        if not any(info.get("local") == "100.101.102.2" for interface in json.loads(interfaces) for info in interface.get("addr_info", [])):
+            return
+        # Recreate the failed container only; Docker's failed endpoint may survive an ordinary start.
+        completed = subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d", "--force-recreate", "--no-deps",
+                                    "--no-build", "--pull", "never", "baserow"], cwd=project,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
+        print(f"Baserow boot recovery exit={completed.returncode}", flush=True)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(f"Baserow boot recovery failed: {type(exc).__name__}", flush=True)
+
+
 def run():
     cfg = config()
     try:
@@ -76,6 +106,14 @@ def run():
     except (FileNotFoundError, ValueError):
         previous = {"active": [], "started": time.time()}
         STATE.write_text(json.dumps(previous))
+    boot = read_boot()
+    if previous.get("boot_id") != boot["id"]:
+        started = boot["started"] if previous.get("boot_id") else previous.get("started", boot["started"])
+        previous = {"active": [], "started": started, "boot_id": boot["id"]}
+        STATE.write_text(json.dumps(previous))
+    if boot["uptime"] < GRACE_SECONDS:
+        recover_boot_baserow()
+        return
     problems = check()
     if time.time() - previous.get("started", 0) < 240 and problems:
         return
@@ -97,7 +135,7 @@ def run():
         except OSError as exc:
             print(f"Remote heartbeat failed: {type(exc).__name__}")
     temp = STATE.with_suffix(".tmp")
-    temp.write_text(json.dumps({"active": active, "started": previous["started"]}, ensure_ascii=False))
+    temp.write_text(json.dumps({"active": active, "started": previous["started"], "boot_id": boot["id"]}, ensure_ascii=False))
     temp.replace(STATE)
 
 

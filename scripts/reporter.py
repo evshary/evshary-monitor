@@ -16,6 +16,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from boot_state import GRACE_SECONDS, read_boot
+
 OUT = Path("/reports")
 STATE = OUT / "state.json"
 AI_REQUESTS = Path("/ai/requests")
@@ -115,7 +117,7 @@ def publish(kind, title, lines, state):
     path = OUT / f"{kind}-{stamp}.txt"
     path.write_text(body + "\n")
     print(json.dumps({"kind": kind, "text": body}, ensure_ascii=False), flush=True)
-    if kind not in {"alert", "analysis"} or telegram_alerts_enabled():
+    if kind not in {"alert", "analysis", "boot"} or telegram_alerts_enabled():
         state.setdefault("pending", []).append(path.name)
 
 
@@ -123,8 +125,8 @@ def flush(state):
     if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
         state["pending"] = []
         return
-    for filename in sorted(state.get("pending", []), key=lambda item: not item.startswith(("alert-", "analysis-")))[:10]:
-        if filename.startswith(("alert-", "analysis-")) and not telegram_alerts_enabled():
+    for filename in sorted(state.get("pending", []), key=lambda item: not item.startswith(("alert-", "analysis-", "boot-")))[:10]:
+        if filename.startswith(("alert-", "analysis-", "boot-")) and not telegram_alerts_enabled():
             state["pending"].remove(filename)
             state_save(state)
             continue
@@ -440,6 +442,138 @@ def new_log_events(state, name, selector, pattern):
     return fresh
 
 
+BOOT_MONITOR_SERVICES = {"grafana", "prometheus", "node-exporter", "loki", "vector", "crowdsec", "reporter"}
+
+
+def begin_boot(state, boot):
+    if state.get("boot_id") == boot["id"]:
+        state["boot_started"] = boot["started"]
+        session = state.get("boot_session")
+        if session:
+            session["started"] = boot["started"]
+        return session
+    previous_id = state.get("boot_id") or state.get("inventory", {}).get("boot", {}).get("id")
+    state["boot_id"] = boot["id"]
+    state["boot_started"] = boot["started"]
+    state["boot_audit_rules"] = 0
+    if previous_id == boot["id"] or (not previous_id and boot["uptime"] >= GRACE_SECONDS):
+        return None
+    previous = state.get("inventory", {})
+    old_session = state.get("boot_session") or {}
+    expected = set(old_session.get("expected", []))
+    known = set(previous.get("containers", {})) | set(old_session.get("known", []))
+    for name, row in previous.get("containers", {}).items():
+        if (row.get("state") == "running" and not is_test_service(name) and not row.get("oneoff")
+                and not row.get("news_worker") and not row.get("backup_stream")
+                and row.get("restart_policy", "unless-stopped") in {"always", "unless-stopped"}):
+            expected.add(name)
+    monitor = {"evshary-monitor-" + name + "-1" for name in BOOT_MONITOR_SERVICES}
+    monitor.update(name for name, status in previous.get("monitor_containers", {}).items() if status == "running")
+    session = {"id": boot["id"], "started": boot["started"], "expected": sorted(expected), "known": sorted(known),
+               "ports": previous.get("ports", []), "expected_monitor": sorted(monitor), "deferred": {}}
+    state["boot_session"] = session
+    # Restart counts from the previous uptime cannot establish a new crash loop.
+    state["restart_history"] = {}
+    return session
+
+
+def boot_rule_reload(timestamp, line, state):
+    started = state.get("boot_started")
+    if started is None or not started <= timestamp / 1e9 <= started + 120:
+        return False
+    message = str(log_message(line))
+    return bool(re.search(r'\btype=CONFIG_CHANGE\b', message) and re.search(r'\bop=add_rule\b', message)
+                and re.search(r'\bres=1\b', message) and re.search(r'\bauid=(?:4294967295|unset)\b', message))
+
+
+def defer_boot_alerts(session, alerts):
+    immediate = []
+    for alert in alerts:
+        kind = None
+        if alert.startswith(("啟動 systemd 服務：", "停止 systemd 服務：", "systemd 服務失敗 ")):
+            kind = "systemd 啟停與初始化"
+        elif alert.startswith(("監控採集異常：", "監控採集目標離線", "主機指標採集失敗",
+                               "RAPL 資料缺失", "根磁碟指標缺失", "AI 用量採集資料過期", "容器資源資料過期",
+                               "5 分鐘未收到 Ubuntu 採集心跳", "CrowdSec 安全事件暫時無法讀取",
+                               "Docker 錯誤突增")):
+            kind = "監控與服務初始化"
+        elif prefix := next((part for part in ("容器重新啟動 ", "容器狀態或 Port 異動 ", "容器健康檢查失敗 ",
+                                              "容器異常退出 ", "容器反覆重啟 ") if alert.startswith(part)), None):
+            # The previous inventory establishes which containers existed before the reboot.
+            name = alert[len(prefix):].split()[0]
+            if name in session["known"] or is_test_service(name):
+                kind = "既有容器開機恢復"
+        elif alert.startswith("新增 TCP 監聽："):
+            previous_ports = {port.rsplit(":", 1)[-1] for port in session["ports"]}
+            addresses = alert.split("：", 1)[1].split(", ")
+            retained = [address for address in addresses if not (re.search(r"%(?:veth|br-)", address)
+                        and address.rsplit(":", 1)[-1] in previous_ports)]
+            if len(retained) != len(addresses):
+                session["deferred"]["既有虛擬網路監聽"] = session["deferred"].get("既有虛擬網路監聽", 0) + len(addresses) - len(retained)
+                if retained:
+                    immediate.append("新增 TCP 監聽：" + ", ".join(retained))
+                continue
+        if kind:
+            session["deferred"][kind] = session["deferred"].get(kind, 0) + 1
+        else:
+            immediate.append(alert)
+    return immediate
+
+
+def boot_health_report(session, state, current):
+    started = dt.datetime.fromtimestamp(session["started"], TZ)
+    lines = [f"開機時間：{started:%Y-%m-%d %H:%M:%S}"]
+    faults = []
+    expected = session["expected"]
+    if current is None:
+        faults.append("開機後監控資料不可用：主機 inventory")
+        lines.append(f"開機前預期服務：{len(expected)} 個，尚無法驗證恢復。")
+    else:
+        containers = current.get("containers", {})
+        for name in expected:
+            row = containers.get(name)
+            if not row or row["state"] != "running":
+                faults.append(f"開機後容器未恢復 {name} ({row['state'] if row else 'missing'})")
+            elif row.get("health") not in {"healthy", "none", None}:
+                faults.append(f"開機後容器健康檢查失敗 {name} ({row['health']})")
+        recovered = len(expected) - len(faults)
+        lines.append(f"開機前預期容器：{recovered}/{len(expected)} 個已恢復。")
+        monitor = set(session["expected_monitor"])
+        observed = current.get("monitor_containers", {})
+        if "evshary-monitor-grafana-access-1" in observed:
+            monitor.add("evshary-monitor-grafana-access-1")
+        unavailable = sorted(name for name in monitor if observed.get(name) != "running")
+        lines.append(f"監控容器：{len(monitor)-len(unavailable)}/{len(monitor)} 個運行中。")
+        faults.extend(f"開機後監控服務未恢復 {name}" for name in unavailable)
+        for unit in current.get("failed", []):
+            faults.append(f"systemd 服務失敗 {unit}")
+        if not current.get("auditd"):
+            faults.append("auditd 系統安全稽核未運行")
+        if current.get("crowdsec") is None:
+            faults.append("CrowdSec 安全事件暫時無法讀取")
+    for check, detail in state.get("health_errors", {}).items():
+        faults.append(f"開機後監控資料不可用：{check} ({detail})")
+    for alert in state.get("metric_active", []):
+        if alert not in faults:
+            faults.append(alert)
+    if "Docker 錯誤突增" in state.get("log_active", []):
+        try:
+            recent_errors = count(DOCKER, ERROR, "2m")
+        except (OSError, ValueError, KeyError, RuntimeError):
+            recent_errors = 0
+        if recent_errors >= 20:
+            faults.append(f"Docker 錯誤突增（開機後最近 2 分鐘 {recent_errors} 筆）")
+    if state.get("journal_missing"):
+        faults.append("5 分鐘未收到 Ubuntu 採集心跳")
+    if state.get("boot_audit_rules"):
+        lines.append(f"auditd 開機載入既有規則：{state['boot_audit_rules']} 筆。")
+    if session["deferred"]:
+        lines.append("開機期間例行事件：" + "；".join(f"{name} {amount}" for name, amount in sorted(session["deferred"].items())))
+    lines.append("仍待處理：" if faults else "開機健康檢查通過。")
+    lines.extend("• " + fault for fault in faults)
+    return lines, faults
+
+
 def recent_log_alerts(state):
     alerts = []
     for _, line in new_log_events(state, "ssh_success", SSH, ACCEPTED):
@@ -475,7 +609,10 @@ def recent_log_alerts(state):
             key = (event[0] if event else timestamp, match[1])
             if key not in audit_ids:
                 audit_ids.add(key)
-                audit_keys[match[1]] += 1
+                if boot_rule_reload(timestamp, line, state):
+                    state["boot_audit_rules"] = state.get("boot_audit_rules", 0) + 1
+                else:
+                    audit_keys[match[1]] += 1
     if audit_keys:
         alerts.append("偵測到 auditd 安全設定異動（" + ", ".join(f"{key} {n} 筆" for key,n in audit_keys.items()) + "）")
     checks = {
@@ -726,6 +863,7 @@ def error_section(categories, current):
 INCIDENT_PREFIXES = (
     "Docker 錯誤突增", "Ubuntu OOM 記錄", "容器反覆重啟 ", "容器異常退出 ", "容器 OOM ", "容器健康檢查失敗 ",
     "部署失敗 ", "部署超過 30 分鐘尚未完成 ",
+    "開機後容器未恢復 ", "開機後容器健康檢查失敗 ", "開機後監控服務未恢復 ", "開機後監控資料不可用",
     "systemd 服務失敗 ", "CPU 溫度超過", "CPU 使用率持續偏高", "RAM 使用率超過",
     "根磁碟使用率超過", "監控採集目標離線", "5 分鐘未收到 Ubuntu 採集心跳",
     "課輔備份或服務恢復失敗", "課輔備份超過", "課輔自動備份或監控紀錄失敗",
@@ -1148,6 +1286,8 @@ def main():
     incident_future = None
     while True:
         now = dt.datetime.now(TZ)
+        boot = read_boot()
+        begin_boot(state, boot)
         alerts = []
         errors = state.setdefault("health_errors", {})
         current = None
@@ -1195,11 +1335,22 @@ def main():
         alerts.extend(check("Ubuntu 日誌心跳", heartbeat) or [])
         # Restore the shared error map; check snapshots may contain a stale copy.
         state["health_errors"] = errors
-        alerts.extend(repeated_restart_alerts(state, alerts, now.timestamp()))
+        session = state.get("boot_session")
+        if session:
+            alerts = defer_boot_alerts(session, alerts)
+        else:
+            alerts.extend(repeated_restart_alerts(state, alerts, now.timestamp()))
         if alerts:
             publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state)
+        if session and boot["uptime"] >= GRACE_SECONDS:
+            lines, faults = boot_health_report(session, state, current)
+            publish("boot", f"🔄 主機開機健康報告｜{now:%Y-%m-%d %H:%M}", lines, state)
+            state.pop("boot_session", None)
+            reserve_incident(state, list(dict.fromkeys(alerts + faults)), now)
+        elif not session:
             reserve_incident(state, alerts, now)
-        incident_future = advance_incidents(state, incident_executor, incident_future, current or state.get("inventory"))
+        if not state.get("boot_session"):
+            incident_future = advance_incidents(state, incident_executor, incident_future, current or state.get("inventory"))
         if current is not None and draft_future is None and not state.get("daily_draft") and (
             "--report-now" in sys.argv or (
                 now.hour >= int(os.getenv("REPORT_HOUR", "9")) and state.get("report_date") != str(now.date())
