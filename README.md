@@ -56,18 +56,22 @@ docker compose exec reporter python reporter.py --test-notification
 ```
 
 每天台灣時間 09:00 開始產生報告，可用 `REPORT_HOUR` 調整。
-報告最上方為 AI 摘要，接著依安全、服務、錯誤及資源分區顯示；
-錯誤詳情呈現已遮蔽常見敏感資訊的日誌範例。
+Telegram 日報先列待確認事項，再顯示入口、備份、資源及 AI 用量。
+完整報告保存在 `runtime/reports/daily-*.txt`，包含安全、服務、錯誤、資源及已遮蔽的日誌範例。
+一般測試容器活動彙整於日報，完整事件保存在 `activity-*.txt`。新增監聽、記憶體不足及安全事件仍會即時通知。
+單則通知失敗時會獨立重試，從上次確認送達的分段接續。Telegram 限流時會依指定等待時間暫停發送。
 AI 摘要透過主機已登入的 Codex CLI 執行，由獨立的使用者 systemd path unit 觸發。
 AI 僅接收結構化統計與錯誤分類，實際日誌範例保留於報告。
 請求和結果目錄分離，Reporter 對結果目錄僅有讀取權限。
-若 AI 未在期限內回覆，會使用規則摘要。可設定 `AI_SUMMARY_ENABLED=false` 停用 AI。
+一般日報使用規則摘要。遇到持續異常、備份失敗、安全告警或非測試 HTTP 5xx 達五筆時，
+才會要求 AI 補充重點。若 AI 未在期限內回覆，會使用規則摘要。可設定 `AI_SUMMARY_ENABLED=false` 停用 AI。
 
 大量錯誤、服務失敗、異常重啟、OOM、溫度及資源告警會先立即通知，再在背景
 採集事件前後的分類日誌、受影響容器狀態及資源指標，由 AI 發送可能原因、影響、
 恢復狀態、證據、信心及後續檢查。AI 只取得結構化資料與固定錯誤分類，分析結果
 保留於 `runtime/reports/analysis-*.txt`，並依即時告警設定傳送 Telegram。
-相同事件預設冷卻 30 分鐘，每 24 小時最多安排 6 次分析；可透過
+容器退出、健康檢查或探測失敗後，會先複查狀態。若服務已恢復且缺乏相關故障證據，
+保留原始通知並釋出 AI 分析名額。相同事件預設冷卻 30 分鐘，每 24 小時最多安排 6 次分析；可透過
 `AI_INCIDENT_COOLDOWN_MINUTES`、`AI_INCIDENT_MAX_PER_DAY` 設定，
 或設定 `AI_INCIDENT_ENABLED=false` 停用新分析。分析超時會回報無法完成。
 每次分析的實際 Token 顯示於通知中，並以 `incident-analysis` 功能計入 AI 用量
@@ -95,6 +99,9 @@ Dashboard 與每日報告；每日摘要以 `daily-summary` 記錄。
 課輔以快照完成時間判斷備份是否逾期，另行檢查服務恢復結果。services 以
 `evshary-services-backup.service` 的成功完成紀錄為準。兩者超過 26 小時未確認
 成功備份會通知一次，下一次成功後重新計時。
+
+學習字典的背景服務失敗會通知，連續失敗會合併。主機只讀取工作數量，排隊超過
+15 分鐘、執行超過 6 分鐘或 15 分鐘內至少兩筆工作失敗時發出告警。
 
 主機每分鐘檢查課輔正式版的就緒端點、開發版的通行碼轉址、services 的 Google
 登入轉址，以及兩條 Cloudflare Tunnel 的 `/ready`。同一項連續三次失敗才通知。
