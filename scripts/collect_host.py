@@ -159,6 +159,25 @@ def service_probes(containers):
     return results
 
 
+def dictionary_queue():
+    # Read only aggregate counts. The worker expires running jobs after six minutes.
+    query = """const {DatabaseSync} = require('node:sqlite');
+const db = new DatabaseSync(process.env.STUDY_DB ?? '/data/study.sqlite', {readOnly:true});
+const now = Date.now();
+console.log(JSON.stringify(db.prepare(`SELECT
+    count(*) FILTER (WHERE status = 'queued') AS queued,
+    count(*) FILTER (WHERE status = 'queued' AND updated < ?) AS overdue,
+    count(*) FILTER (WHERE status = 'running' AND updated < ?) AS stalled,
+    count(*) FILTER (WHERE status = 'error' AND updated >= ?) AS failed
+    FROM dictionary_jobs`).get(now - 900000, now - 360000, now - 900000)));
+db.close();"""
+    try:
+        result = json.loads(run("docker", "exec", "evshary-services-study-1", "node", "-e", query))
+        return {name: int(result[name]) for name in ("queued", "overdue", "stalled", "failed")}
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+
+
 def deployment_runs():
     records = []
     for path in (ROOT / "runtime/deployments").glob("*.json"):
@@ -318,7 +337,7 @@ def collect():
     runs = backup_runs()
     result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": runs, "deployment_runs": deployment_runs(),
-              "probes": probes, "backup_successes": backup_successes(runs),
+              "probes": probes, "backup_successes": backup_successes(runs), "dictionary_queue": dictionary_queue(),
               "container_sampled_at": container_sampled_at, "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:

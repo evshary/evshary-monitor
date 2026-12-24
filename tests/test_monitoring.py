@@ -362,6 +362,22 @@ class MonitoringRegressionTests(unittest.TestCase):
         self.assertEqual(state["ssh_success"], 1)
         self.assertEqual(len(state["health_errors"]), 2)
 
+    def test_dictionary_queue_and_worker_failures_are_deduplicated(self):
+        now = 2_000_000_000
+        state = {}
+        queue = {"queued": 4, "overdue": 2, "stalled": 1, "failed": 3}
+        current = {"time": now, "dictionary_queue": queue}
+        self.assertEqual(len(reporter.service_alerts(current, state)), 2)
+        self.assertEqual(reporter.service_alerts({**current, "time": now + 60}, state), [])
+        healthy = {key: 0 for key in queue}
+        reporter.service_alerts({"time": now + 120, "dictionary_queue": healthy}, state)
+        self.assertEqual(len(reporter.service_alerts({**current, "time": now + 180}, state)), 2)
+        event = "evshary-study-dictionary.service: Failed with result 'exit-code'"
+        with patch.object(reporter, "new_log_events", return_value=[(now * 10**9, event), ((now + 5) * 10**9, event)]):
+            alerts = reporter.routine_failures(state)
+            self.assertEqual(len(alerts), 1)
+            self.assertFalse(reporter.incident_triggers(alerts))
+
     def test_metric_failure_preserves_only_its_previous_alert_and_other_checks_continue(self):
         cpu = "CPU 使用率持續偏高"
         ram = "RAM 使用率超過 90%"

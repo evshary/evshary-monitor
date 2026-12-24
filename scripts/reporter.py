@@ -298,6 +298,20 @@ def service_alerts(current, state):
         if state.get("overdue_backups", {}).get(service) != reason:
             alerts.append(Alert(f"{service} {reason}", "backup_freshness", service))
     state["overdue_backups"] = overdue
+    if "dictionary_queue" in current:
+        queue = current["dictionary_queue"]
+        issues = {}
+        if queue is None:
+            issues["unavailable"] = "無法讀取字典工作狀態"
+        else:
+            if queue["overdue"] or queue["stalled"]:
+                issues["backlog"] = f"排隊超過 15 分鐘 {queue['overdue']} 筆，執行超過 6 分鐘 {queue['stalled']} 筆"
+            if queue["failed"] >= 2:
+                issues["failed"] = f"最近 15 分鐘有 {queue['failed']} 筆工作失敗"
+        for kind, message in issues.items():
+            if kind not in state.get("dictionary_issues", []):
+                alerts.append(Alert(f"學習字典｜{message}", "dictionary_" + kind, "evshary-study"))
+        state["dictionary_issues"] = list(issues)
     return alerts
 
 
@@ -691,12 +705,18 @@ def ssh_failures(state):
 
 def routine_failures(state):
     alerts = []
-    routine_failures = new_log_events(state, "routine_worker_failure", JOURNAL,
-                                      r"(packagekit|evshary-news-summarize|evshary-news-refresh|evshary-services-backup)\.service: Failed with result")
-    for _, line in routine_failures:
-        match = re.search(r"(packagekit|evshary-news-summarize|evshary-news-refresh|evshary-services-backup)\.service: Failed with result", line)
+    pattern = r"(packagekit|evshary-news-summarize|evshary-news-refresh|evshary-services-backup|evshary-study-dictionary)\.service: Failed with result"
+    routine_failures = new_log_events(state, "routine_worker_failure", JOURNAL, pattern)
+    for timestamp, line in routine_failures:
+        match = re.search(pattern, line)
         if match:
-            alerts.append(f"systemd 服務失敗 {match[1]}.service")
+            unit = match[1] + ".service"
+            if unit == "evshary-study-dictionary.service":
+                if timestamp - state.get("dictionary_failure_at", 0) > 900 * 10**9:
+                    alerts.append(Alert("學習字典｜背景工作執行失敗", "dictionary_worker", "evshary-study"))
+                state["dictionary_failure_at"] = timestamp
+            else:
+                alerts.append(f"systemd 服務失敗 {unit}")
     # Capture preflight and telemetry failures before a maintenance record can be written.
     return alerts
 
