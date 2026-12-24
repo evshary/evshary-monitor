@@ -362,6 +362,58 @@ class MonitoringRegressionTests(unittest.TestCase):
         self.assertEqual(state["ssh_success"], 1)
         self.assertEqual(len(state["health_errors"]), 2)
 
+    def test_metric_failure_preserves_only_its_previous_alert_and_other_checks_continue(self):
+        cpu = "CPU 使用率持續偏高"
+        ram = "RAM 使用率超過 90%"
+        error = f"指標 {cpu}"
+        state = {"metric_active": [cpu], "health_errors": {"數值指標": "TimeoutError"}}
+        cpu_result = TimeoutError()
+
+        def query(expression, timeout):
+            if "node_cpu_seconds_total" in expression:
+                if isinstance(cpu_result, Exception):
+                    raise cpu_result
+                return cpu_result
+            return [{}] if "node_memory_MemAvailable_bytes" in expression else []
+
+        with patch.object(reporter, "prom", side_effect=query):
+            alerts = reporter.metric_alerts(state)
+            self.assertIn(ram, alerts)
+            self.assertIn(f"監控採集異常：{error} (TimeoutError)", alerts)
+            self.assertEqual(state["metric_active"], [cpu, ram])
+            self.assertEqual(state["health_errors"], {error: "TimeoutError"})
+            self.assertEqual(reporter.metric_alerts(state), [])
+            cpu_result = [{}]
+            self.assertEqual(reporter.metric_alerts(state), [])
+            self.assertEqual(state["health_errors"], {})
+            cpu_result = []
+            self.assertEqual(reporter.metric_alerts(state), [])
+            self.assertEqual(state["metric_active"], [ram])
+            cpu_result = [{}]
+            self.assertEqual(reporter.metric_alerts(state), [cpu])
+
+    def test_metric_service_alerts_are_independent_of_bad_settings_and_other_services(self):
+        source = "AI 用量採集失敗：evshary-study"
+        spike = "AI Token 用量突增：evshary-news"
+        state = {"metric_active": [source, spike]}
+        rows = [{"metric": {"service": "evshary-study"}}, {"metric": {"service": "evshary-monitor"}}]
+
+        def query(expression, timeout):
+            return rows if expression == "monitor_ai_usage_source_up == 0" else []
+
+        with patch.object(reporter, "prom", side_effect=query), \
+                patch.dict("os.environ", {"POWER_ALERT_WATTS": "invalid", "AI_TOKEN_SPIKE_RATIO": "invalid"}):
+            alerts = reporter.metric_alerts(state)
+            self.assertIn("AI 用量採集失敗：evshary-monitor", alerts)
+            self.assertEqual(len(state["health_errors"]), 2)
+            self.assertIn(spike, state["metric_active"])
+            self.assertEqual(reporter.metric_alerts(state), [])
+            rows.pop(0)
+            with patch.dict("os.environ", {"POWER_ALERT_WATTS": "", "AI_TOKEN_SPIKE_RATIO": "0"}):
+                self.assertEqual(reporter.metric_alerts(state), [])
+                self.assertEqual(state["metric_active"], ["AI 用量採集失敗：evshary-monitor"])
+                self.assertEqual(state["health_errors"], {})
+
     def test_bursts_are_per_service_and_independent_of_display_text(self):
         def row(service, count):
             return {"metric": {"service": service}, "value": [1, str(count)]}

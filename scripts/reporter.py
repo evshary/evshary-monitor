@@ -37,15 +37,15 @@ def request(url, params=None, payload=None, timeout=30):
         return json.load(response)
 
 
-def query(base, path, expression):
-    result = request(base + path, {"query": expression})
+def query(base, path, expression, timeout=30):
+    result = request(base + path, {"query": expression}, timeout=timeout)
     if result.get("status") != "success":
         raise RuntimeError("query failed")
     return result["data"]["result"]
 
 
-def prom(expression):
-    return query("http://prometheus:9090", "/api/v1/query", expression)
+def prom(expression, timeout=30):
+    return query("http://prometheus:9090", "/api/v1/query", expression, timeout=timeout)
 
 
 def loki(expression):
@@ -799,8 +799,7 @@ def log_checks():
         yield spec[2], lambda state, spec=spec: docker_bursts(state, *spec)
 
 
-def metric_alerts(state):
-    alerts = []
+def metric_checks():
     checks = {
         "CPU 使用率持續偏高": '100 * (1 - sum(rate(node_cpu_seconds_total{mode="idle"}[5m])) / sum(rate(node_cpu_seconds_total[5m]))) > 90',
         "RAM 使用率超過 90%": '100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90',
@@ -814,32 +813,56 @@ def metric_alerts(state):
         "AI 用量採集資料過期": 'absent(node_textfile_mtime_seconds{file=~".*ai_usage.prom"}) or time() - node_textfile_mtime_seconds{file=~".*ai_usage.prom"} > 900',
         "CPU 溫度超過 90°C": 'max(node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}) > 90',
     }
-    power_limit = os.getenv("POWER_ALERT_WATTS", "")
-    if power_limit:
-        checks["平台功耗持續偏高"] = f"sum(rate(node_rapl_psys_joules_total[5m])) > {float(power_limit)}"
-    active = []
     for label, expression in checks.items():
-        result = prom(expression)
-        if result:
-            active.append(label)
-            if label not in state.get("metric_active", []):
-                alerts.append(label)
+        yield label, expression, False
+    yield "平台功耗持續偏高", power_expression, False
+    yield "AI 用量採集失敗", "monitor_ai_usage_source_up == 0", True
+    yield "AI Token 用量突增", token_spike_expression, True
+
+
+def power_expression():
+    limit = os.getenv("POWER_ALERT_WATTS", "")
+    if limit:
+        return f"sum(rate(node_rapl_psys_joules_total[5m])) > {float(limit)}"
+
+
+def token_spike_expression():
     ratio = float(os.getenv("AI_TOKEN_SPIKE_RATIO", "3"))
-    minimum = float(os.getenv("AI_TOKEN_SPIKE_MIN", "100000"))
-    service_checks = {"AI 用量採集失敗": "monitor_ai_usage_source_up == 0"}
     if ratio > 0:
-        service_checks["AI Token 用量突增"] = (
+        minimum = float(os.getenv("AI_TOKEN_SPIKE_MIN", "100000"))
+        return (
             f'monitor_ai_tokens{{period="24h",kind="total_tokens"}} > {minimum} '
             f'and on(service) (monitor_ai_tokens{{period="24h",kind="total_tokens"}} > on(service) '
             f'({ratio} * monitor_ai_baseline_daily_tokens)) '
             'and on(service) (monitor_ai_baseline_ready == 1) and on(service) (monitor_ai_usage_source_up == 1)')
-    for label, expression in service_checks.items():
-        for item in prom(expression):
-            service = item["metric"].get("service", "unknown")
-            description = f"{label}：{service}"
-            active.append(description)
-            if description not in state.get("metric_active", []):
-                alerts.append(description)
+
+
+def metric_matches(label, expression, per_service):
+    if callable(expression):
+        expression = expression()
+    if not expression:
+        return []
+    rows = prom(expression, timeout=5)
+    if not per_service:
+        return [label] if rows else []
+    return sorted({f"{label}：{row['metric']['service']}" for row in rows})
+
+
+def metric_alerts(state):
+    alerts = []
+    previous = state.get("metric_active", [])
+    active = []
+    # Keep the legacy list for boot reports and upgrades. Each rule owns only its entries.
+    errors = state.setdefault("health_errors", {})
+    errors.pop("數值指標", None)
+    for label, expression, per_service in metric_checks():
+        matches = run_check({"health_errors": errors}, alerts, f"指標 {label}",
+                            lambda _: metric_matches(label, expression, per_service))
+        if matches is None:
+            active.extend(item for item in previous if item == label or item.startswith(label + "："))
+            continue
+        active.extend(matches)
+        alerts.extend(item for item in matches if item not in previous)
     state["metric_active"] = active
     return alerts
 
@@ -1520,7 +1543,7 @@ def main():
             alerts.extend(changes)
         for name, operation in log_checks():
             alerts.extend(check(name, operation) or [])
-        alerts.extend(check("數值指標", metric_alerts) or [])
+        alerts.extend(metric_alerts(state))
 
         def heartbeat(working):
             missing = count(JOURNAL, "evshary-monitor host collection heartbeat", "5m") == 0
