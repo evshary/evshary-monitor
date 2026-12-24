@@ -345,6 +345,49 @@ class MonitoringRegressionTests(unittest.TestCase):
         reporter.service_alerts({**current, "time": now + 240, "probes": {"tutoring-fixed-tunnel": "ok"}}, state)
         self.assertEqual(state["probe_failures"], {})
 
+    def test_log_checks_commit_independently(self):
+        state, alerts = {}, []
+        def events(working, name, *args):
+            working[name] = 1
+            return [(1, "Accepted publickey for test from 192.0.2.1 port 22 ssh2")] if name == "ssh_success" else []
+        def count(selector, *args):
+            if selector == reporter.DOCKER:
+                raise TimeoutError()
+            return 0
+        with patch.object(reporter, "new_log_events", side_effect=events), \
+                patch.object(reporter, "count", side_effect=count), patch.object(reporter, "trusted_ssh", return_value=False):
+            for name, operation in reporter.log_checks():
+                alerts.extend(reporter.run_check(state, alerts, name, operation) or [])
+        self.assertTrue(any("SSH 登入成功" in alert for alert in alerts))
+        self.assertEqual(state["ssh_success"], 1)
+        self.assertEqual(len(state["health_errors"]), 2)
+
+    def test_bursts_are_per_service_and_independent_of_display_text(self):
+        def row(service, count):
+            return {"metric": {"service": service}, "value": [1, str(count)]}
+        state = {}
+        with patch.object(reporter, "count", return_value=[row("evshary-services-e2e-news-1", 100),
+                                                           row("tutoring-proxy-1", 6), row("evshary-services-gateway-1", 21)]):
+            alerts = [a for spec in reporter.DOCKER_CHECKS for a in reporter.docker_bursts(state, *spec)]
+            self.assertEqual(len(alerts), 3)
+            self.assertFalse(any("e2e" in a for a in alerts))
+            self.assertFalse(any(reporter.docker_bursts(state, *spec) for spec in reporter.DOCKER_CHECKS))
+        renamed = reporter.Alert("改寫通知", "http_5xx", "tutoring-proxy-1", analyze=True)
+        self.assertIn("http_5xx:tutoring-proxy-1", reporter.incident_triggers([renamed]))
+
+    def test_maintenance_only_excludes_503_within_backup_window(self):
+        now = 2_000_000_000
+        state = {"inventory": {"backup_runs": [{"start": now - 120, "end": now - 60, "status": "success"}]}}
+        values = [[str((now - age) * 10**9), ""] for age in (150, 110, 80, 30)]
+        response = {"data": {"result": [{"values": values}]}}
+        counts = [{"metric": {"service": "tutoring-proxy-1"}, "value": [now, "6"]}]
+        with patch.object(reporter.time, "time", return_value=now), \
+                patch.object(reporter, "request", return_value=response), \
+                patch.object(reporter, "count", return_value=counts):
+            self.assertEqual(reporter.docker_bursts(state, *reporter.DOCKER_CHECKS[1]), [])
+            counts[0]["value"][1] = "7"
+            self.assertEqual(len(reporter.docker_bursts(state, *reporter.DOCKER_CHECKS[1])), 1)
+
     def test_boot_grace_groups_expected_startup_but_preserves_security(self):
         state = {"boot_id": "previous", "inventory": {"containers": {
             "tutoring-web-1": {"state": "running", "restart_policy": "unless-stopped"},

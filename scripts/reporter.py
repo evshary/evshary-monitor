@@ -648,13 +648,16 @@ def boot_health_report(session, state, current):
     for alert in state.get("metric_active", []):
         if alert not in faults:
             faults.append(alert)
-    if "Docker 錯誤突增" in state.get("log_active", []):
-        try:
-            recent_errors = count(DOCKER, ERROR, "2m")
-        except (OSError, ValueError, KeyError, RuntimeError):
-            recent_errors = 0
-        if recent_errors >= 20:
-            faults.append(f"Docker 錯誤突增（開機後最近 2 分鐘 {recent_errors} 筆）")
+    if current:
+        for name, result in current.get("probes", {}).items():
+            if state.get("probe_failures", {}).get(name, 0) >= 3:
+                faults.append(Alert(f"開機後服務探測失敗 {name}（{result}）", "probe", name, analyze=True))
+    for kind, pattern, label, threshold in DOCKER_CHECKS:
+        if state.get(kind):
+            try:
+                faults.extend(docker_bursts({}, kind, pattern, label, threshold, "2m"))
+            except (OSError, ValueError, KeyError, RuntimeError):
+                faults.append(f"開機後監控資料不可用：{label}")
     if state.get("journal_missing"):
         faults.append("5 分鐘未收到 Ubuntu 採集心跳")
     if state.get("boot_audit_rules"):
@@ -666,7 +669,7 @@ def boot_health_report(session, state, current):
     return lines, faults
 
 
-def recent_log_alerts(state):
+def ssh_logins(state):
     alerts = []
     for _, line in new_log_events(state, "ssh_success", SSH, ACCEPTED):
         match = re.search(SSH_SUCCESS, line)
@@ -674,10 +677,20 @@ def recent_log_alerts(state):
             method, user, address = match.groups()
             if not trusted_ssh(method, user, address):
                 alerts.append(f"SSH 登入成功，帳號 {user}，來源 {address}，驗證 {method}")
+    return alerts
+
+
+def ssh_failures(state):
+    alerts = []
     failures = count(SSH, FAILED, "5m")
     if failures >= 10 and not state.get("ssh_burst"):
         alerts.append(f"SSH 5 分鐘內登入失敗 {failures} 次")
     state["ssh_burst"] = failures >= 10
+    return alerts
+
+
+def routine_failures(state):
+    alerts = []
     routine_failures = new_log_events(state, "routine_worker_failure", JOURNAL,
                                       r"(packagekit|evshary-news-summarize|evshary-news-refresh|evshary-services-backup)\.service: Failed with result")
     for _, line in routine_failures:
@@ -685,11 +698,21 @@ def recent_log_alerts(state):
         if match:
             alerts.append(f"systemd 服務失敗 {match[1]}.service")
     # Capture preflight and telemetry failures before a maintenance record can be written.
+    return alerts
+
+
+def backup_failures(state):
+    alerts = []
     for timestamp, _ in new_log_events(state, "tutoring_backup_failure", '{source="docker",service="tutoring-backup-1"}',
                                        r"自動備份失敗|備份監控紀錄寫入失敗"):
         runs = state.get("inventory", {}).get("backup_runs", [])
         if not any(run.get("status") == "failed" and abs(timestamp / 10**9 - run.get("end", 0)) < 120 for run in runs):
             alerts.append("課輔自動備份或監控紀錄失敗")
+    return alerts
+
+
+def audit_alerts(state):
+    alerts = []
     audit_events = new_log_events(state, "audit_event", '{source="audit"}',
                                   r'evshary_(identity|ssh|privilege|persistence)')
     audit_keys = Counter()
@@ -707,19 +730,73 @@ def recent_log_alerts(state):
                     audit_keys[match[1]] += 1
     if audit_keys:
         alerts.append("偵測到 auditd 安全設定異動（" + ", ".join(f"{key} {n} 筆" for key,n in audit_keys.items()) + "）")
-    checks = {
-        "Ubuntu OOM 記錄": (JOURNAL, r'(?i)out of memory|oom-kill|killed process [0-9]+', 1),
-        "Docker 錯誤突增": (DOCKER, ERROR, 20),
-    }
-    active = []
-    for name, (selector, pattern, threshold) in checks.items():
-        events = count(selector, pattern, "5m")
-        if events >= threshold:
-            active.append(name)
-            if name not in state.get("log_active", []):
-                alerts.append(f"{name}（5 分鐘 {events} 筆）")
-    state["log_active"] = active
     return alerts
+
+
+HTTP_5XX = r'"http_status"\s*:\s*5[0-9]{2}\b'
+DOCKER_CHECKS = (
+    ("docker_errors", ERROR, "Docker 錯誤突增", 20),
+    ("http_5xx", HTTP_5XX, "HTTP 5xx 突增", 5),
+)
+
+
+def docker_bursts(state, kind, pattern, label, threshold, interval="5m"):
+    active = []
+    alerts = []
+    for row in count(DOCKER, pattern, interval, "service"):
+        name = row["metric"].get("service", "unknown")
+        events = int(float(row["value"][1]))
+        if is_test_service(name) or events < threshold:
+            continue
+        if kind == "http_5xx" and name == "tutoring-proxy-1":
+            events -= maintenance_responses(state, interval)
+            if events < threshold:
+                continue
+        active.append(name)
+        if name not in state.get(kind, []):
+            alerts.append(Alert(f"{label} {name}（{interval[:-1]} 分鐘 {events} 筆）", kind, name,
+                                analyze=True, boot_group="監控與服務初始化"))
+    state[kind] = active
+    return alerts
+
+
+def maintenance_responses(state, interval):
+    # Count only 503s inside a bounded, recorded backup window. Other 5xx still count.
+    end = time.time()
+    start = end - int(interval[:-1]) * 60
+    windows = [(run["start"], min(run.get("end", end), run["start"] + BACKUP_MAX_SECONDS))
+               for run in state.get("inventory", {}).get("backup_runs", [])
+               if run["status"] in {"running", "success"} and run["start"] <= end
+               and run.get("end", end) >= start and run["start"] + BACKUP_MAX_SECONDS >= start]
+    if not windows:
+        return 0
+    pattern = json.dumps(r'"http_status"\s*:\s*503\b')
+    data = request("http://loki:3100/loki/api/v1/query_range", {
+        "query": '{source="docker",service="tutoring-proxy-1"} |~ ' + pattern,
+        "start": int(start * 1e9), "end": int(end * 1e9), "limit": 5000,
+    })
+    return sum(any(begin <= int(stamp) / 1e9 <= finish for begin, finish in windows)
+               for row in data["data"]["result"] for stamp, _ in row["values"])
+
+
+def oom_alerts(state):
+    events = count(JOURNAL, r'(?i)out of memory|oom-kill|killed process [0-9]+', "5m")
+    previous = state.get("oom_active")
+    state["oom_active"] = events > 0
+    if events and not previous:
+        return [Alert(f"Ubuntu OOM 記錄（5 分鐘 {events} 筆）", "oom", analyze=True)]
+    return []
+
+
+def log_checks():
+    yield "SSH 登入", ssh_logins
+    yield "SSH 登入失敗", ssh_failures
+    yield "排程服務", routine_failures
+    yield "課輔備份日誌", backup_failures
+    yield "安全稽核", audit_alerts
+    yield "Ubuntu OOM", oom_alerts
+    for spec in DOCKER_CHECKS:
+        yield spec[2], lambda state, spec=spec: docker_bursts(state, *spec)
 
 
 def metric_alerts(state):
@@ -1018,7 +1095,7 @@ def incident_category(message):
         (r"(?i)ingestion rate limit exceeded", "Loki 日誌寫入速率限制"),
         (r"(?i)failed to start|Failed with result", "systemd 服務失敗"),
         (r"(?i)network is unreachable|no route to host", "網路無法連線"),
-        (r"(?i)DNS.*(?:timed? out|timeout|failed)", "DNS 查詢失敗"),
+        (r"(?i)could not be resolved|host not found in upstream|DNS.*(?:timed? out|timeout|failed)", "DNS 查詢失敗"),
         (r"(?i)duplicate key value violates unique constraint", "資料庫唯一鍵衝突"),
         (r"(?i)connection refused", "連線遭拒"),
         (r"(?i)timed? out|timeout", "連線或操作逾時"),
@@ -1066,6 +1143,9 @@ def incident_evidence(job, snapshot):
         duration = max(1, int(end - begin))
         query_string = f'sum by(service)(count_over_time({DOCKER} |~ {json.dumps(ERROR)} [{duration}s]))'
         rows = request("http://loki:3100/loki/api/v1/query", {"query": query_string, "time": int(end * 1e9)}, timeout=6)["data"]["result"]
+        targets = set(job.get("services", []))
+        rows = [row for row in rows if not is_test_service(row["metric"].get("service", ""))
+                and (not targets or row["metric"].get("service") in targets)]
         for row in sorted(rows, key=lambda item: float(item["value"][1]), reverse=True)[:6]:
             service = incident_service(row["metric"].get("service"))
             facts["error_counts"].append({"service": service, "count": int(float(row["value"][1])), "test": is_test_service(service)})
@@ -1075,6 +1155,12 @@ def incident_evidence(job, snapshot):
                 facts["unavailable"].append("Docker 分類：" + service)
     except Exception:
         facts["unavailable"].append("Docker 錯誤統計")
+    for service in job.get("services", []):
+        selector = '{source="docker",service=' + json.dumps(service) + '}'
+        try:
+            facts["events"].extend(sample(selector, HTTP_5XX, 15))
+        except Exception:
+            facts["unavailable"].append("HTTP 5xx：" + service)
     checks = [
         (JOURNAL, r"(?i)CTRL-EVENT-DISCONNECTED|CTRL-EVENT-CONNECTED|ssid-not-found|authentication.*timed out|Activation: successful|supplicant interface state:.*-> disconnected|oom-kill|out of memory|Failed with result", "主機網路及服務事件"),
         (DOCKER, r"Registered tunnel connection", "Tunnel 恢復事件"),
@@ -1088,16 +1174,17 @@ def incident_evidence(job, snapshot):
                                "exit_code": event.get("exit_code"),
                                "time": dt.datetime.fromtimestamp(event["time"] / 1e9, TZ).strftime("%H:%M:%S")}
                               for event in (snapshot or {}).get("container_fault_events", [])
-                              if begin <= event["time"] / 1e9 <= end][-30:]
+                              if begin <= event["time"] / 1e9 <= end and not is_test_service(event["name"])
+                              and (not job.get("services") or event["name"] in job["services"])][-30:]
     facts["deployments"] = [{"project": incident_service(run["project"]), "status": run["status"],
                               "start": dt.datetime.fromtimestamp(run["start"], TZ).strftime("%H:%M:%S"),
                               "end": dt.datetime.fromtimestamp(run["end"], TZ).strftime("%H:%M:%S") if run.get("end") else None,
                               "exit_code": run.get("exit_code")}
                              for run in (snapshot or {}).get("deployment_runs", [])
                              if run["start"] <= end and run.get("end", end) >= begin][-10:]
-    active_services = {entry["service"] for entry in facts["error_counts"]}
+    active_services = {entry["service"] for entry in facts["error_counts"]} | set(job.get("services", []))
     for name, row in (snapshot or {}).get("containers", {}).items():
-        if name in active_services or any(name in alert for alert in job["alerts"]) or row.get("health") == "unhealthy":
+        if name in active_services or (not job.get("services") and (any(name in alert for alert in job["alerts"]) or row.get("health") == "unhealthy")):
             facts["containers"].append({"service": incident_service(name), "state": incident_service(row.get("state")),
                                         "health": incident_service(row.get("health")), "restarts": row.get("restarts"),
                                         "exit_code": row.get("exit_code"), "oom": bool(row.get("oom")), "test": is_test_service(name)})
@@ -1233,7 +1320,7 @@ def daily(current):
     audit = count('{source="audit"}', 'evshary_(identity|ssh|privilege|persistence)', "24h")
     journal_errors = count(JOURNAL, ERROR, "24h", "service")
     docker_errors = count(DOCKER, ERROR, "24h", "service")
-    http_pipeline = " |~ " + json.dumps(r'"http_status"\s*:\s*5[0-9]{2}\b')
+    http_pipeline = " |~ " + json.dumps(HTTP_5XX)
     http_errors = loki(f'sum by(service)(count_over_time({DOCKER}{http_pipeline} [24h]))')
     log_counts = loki(f"sum by(service)(count_over_time({DOCKER}[24h]))")
     error_lines, error_facts = error_section([
@@ -1360,6 +1447,25 @@ def finish_report(draft):
     return [heading, *("• " + line for line in summary), "", *draft["lines"]]
 
 
+def run_check(state, alerts, name, operation):
+    # Commit only successful checks. Keep the error map shared across checks.
+    errors = state.setdefault("health_errors", {})
+    working = deepcopy(state)
+    try:
+        result = operation(working)
+    except Exception as exc:
+        detail = type(exc).__name__
+        if errors.get(name) != detail:
+            alerts.append(Alert(f"監控採集異常：{name} ({detail})", "collection", name,
+                                boot_group="監控與服務初始化"))
+        errors[name] = detail
+        return None
+    working["health_errors"] = errors
+    state.update(working)
+    errors.pop(name, None)
+    return result
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     if "--test-notification" in sys.argv:
@@ -1393,19 +1499,7 @@ def main():
         current = None
 
         def check(name, operation):
-            # A failed check must not consume events or suppress unrelated checks.
-            working = deepcopy(state)
-            try:
-                result = operation(working)
-            except Exception as exc:
-                detail = type(exc).__name__
-                if errors.get(name) != detail:
-                    alerts.append(f"監控採集異常：{name} ({detail})")
-                errors[name] = detail
-                return None
-            state.update(working)
-            errors.pop(name, None)
-            return result
+            return run_check(state, alerts, name, operation)
 
         def inventory_check(working):
             current = inventory()
@@ -1424,7 +1518,8 @@ def main():
         if result := check("主機與 CrowdSec", inventory_check):
             current, changes = result
             alerts.extend(changes)
-        alerts.extend(check("日誌", recent_log_alerts) or [])
+        for name, operation in log_checks():
+            alerts.extend(check(name, operation) or [])
         alerts.extend(check("數值指標", metric_alerts) or [])
 
         def heartbeat(working):
@@ -1434,8 +1529,6 @@ def main():
             return ["5 分鐘未收到 Ubuntu 採集心跳"] if missing and not previous else []
 
         alerts.extend(check("Ubuntu 日誌心跳", heartbeat) or [])
-        # Restore the shared error map; check snapshots may contain a stale copy.
-        state["health_errors"] = errors
         session = state.get("boot_session")
         if session:
             alerts = defer_boot_alerts(session, alerts)
