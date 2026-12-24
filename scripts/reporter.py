@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -81,28 +82,65 @@ def state_save(state):
     temp.replace(STATE)
 
 
-def telegram(message):
+def telegram_chunks(message):
+    # Limit by UTF-16 units, including emoji and single lines longer than the limit.
+    chunk = ""
+    size = 0
+    for line in message.splitlines(keepends=True):
+        length = len(line.encode("utf-16-le")) // 2
+        if chunk and size + length > 3900:
+            if chunk.strip():
+                yield chunk.rstrip()
+            chunk, size = "", 0
+        if length > 3900:
+            for char in line:
+                units = 2 if ord(char) > 65535 else 1
+                if size + units > 3900:
+                    if chunk.strip():
+                        yield chunk.rstrip()
+                    chunk, size = "", 0
+                chunk += char
+                size += units
+        else:
+            chunk += line
+            size += length
+    if chunk.strip():
+        yield chunk.rstrip()
+
+
+class TelegramRateLimit(Exception):
+    def __init__(self, response):
+        try:
+            self.delay = max(1, int(response["parameters"]["retry_after"]))
+        except (KeyError, ValueError, TypeError):
+            self.delay = 60
+
+
+def telegram(message, start=0, on_sent=None):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat = os.getenv("TELEGRAM_CHAT_ID", "")
     if not token or not chat:
         return False
-    # Token stays in the request URL; avoid logging URL-bearing exceptions.
-    chunks = []
-    chunk = ""
-    for line in message.splitlines(keepends=True):
-        for start in range(0, len(line), 3000):
-            part = line[start:start + 3000]
-            if chunk and len((chunk + part).encode("utf-16-le")) // 2 > 3900:
-                chunks.append(chunk.rstrip())
-                chunk = ""
-            chunk += part
-    if chunk.strip():
-        chunks.append(chunk.rstrip())
-    for chunk in chunks:
-        response = request(f"https://api.telegram.org/bot{token}/sendMessage",
-                           payload={"chat_id": chat, "text": chunk})
+    for index, chunk in enumerate(telegram_chunks(message)):
+        if index < start:
+            continue
+        try:
+            response = request(f"https://api.telegram.org/bot{token}/sendMessage",
+                               payload={"chat_id": chat, "text": chunk}, timeout=10)
+        except HTTPError as exc:
+            if exc.code != 429:
+                raise
+            try:
+                response = json.load(exc)
+            except (ValueError, OSError):
+                response = {}
+            raise TelegramRateLimit(response) from None
+        if response.get("error_code") == 429:
+            raise TelegramRateLimit(response)
         if not response.get("ok"):
             raise RuntimeError("Telegram rejected the notification")
+        if on_sent:
+            on_sent(index + 1)
     return True
 
 
@@ -110,7 +148,7 @@ def telegram_alerts_enabled():
     return os.getenv("TELEGRAM_ALERTS_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
 
 
-def publish(kind, title, lines, state):
+def publish(kind, title, lines, state, brief=None):
     now = dt.datetime.now(TZ)
     body = title + "\n" + "\n".join(lines)
     stamp = now.strftime("%Y-%m-%d_%H%M%S_%f")
@@ -119,23 +157,49 @@ def publish(kind, title, lines, state):
     print(json.dumps({"kind": kind, "text": body}, ensure_ascii=False), flush=True)
     if kind not in {"alert", "analysis", "boot"} or telegram_alerts_enabled():
         state.setdefault("pending", []).append(path.name)
+        if brief is not None:
+            state.setdefault("telegram_delivery", {})[path.name] = {"text": brief}
 
 
 def flush(state):
     if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
         state["pending"] = []
+        state.pop("telegram_delivery", None)
         return
-    for filename in sorted(state.get("pending", []), key=lambda item: not item.startswith(("alert-", "analysis-", "boot-")))[:10]:
-        if filename.startswith(("alert-", "analysis-", "boot-")) and not telegram_alerts_enabled():
-            state["pending"].remove(filename)
-            state_save(state)
+    now = time.time()
+    if state.get("telegram_retry_at", 0) > now:
+        return
+    state.pop("telegram_retry_at", None)
+    delivery = state.setdefault("telegram_delivery", {})
+    pending = sorted(state.get("pending", []), key=lambda item: not item.startswith(("alert-", "analysis-", "boot-")))
+    attempted = 0
+    for filename in pending:
+        item = delivery.setdefault(filename, {})
+        if item.get("retry_at", 0) > now:
             continue
-        try:
-            telegram((OUT / filename).read_text())
-        except Exception as exc:
-            print(f"Telegram delivery failed ({type(exc).__name__}); will retry", flush=True)
+        if attempted >= 10:
             break
+        attempted += 1
+        if not filename.startswith(("alert-", "analysis-", "boot-")) or telegram_alerts_enabled():
+            def sent(index):
+                item["sent"] = index
+                state_save(state)
+
+            try:
+                message = item["text"] if "text" in item else (OUT / filename).read_text()
+                telegram(message, item.get("sent", 0), sent)
+            except TelegramRateLimit as exc:
+                state["telegram_retry_at"] = time.time() + exc.delay
+                state_save(state)
+                break
+            except Exception as exc:
+                item["attempts"] = item.get("attempts", 0) + 1
+                item["retry_at"] = time.time() + min(3600, 60 * 2 ** min(6, item["attempts"] - 1))
+                print(f"Telegram delivery failed ({type(exc).__name__}); will retry", flush=True)
+                state_save(state)
+                continue
         state["pending"].remove(filename)
+        delivery.pop(filename, None)
         state_save(state)
 
 

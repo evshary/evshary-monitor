@@ -378,6 +378,43 @@ class MonitoringRegressionTests(unittest.TestCase):
             self.assertEqual(len(alerts), 1)
             self.assertFalse(reporter.incident_triggers(alerts))
 
+    def test_telegram_retry_skips_sent_chunks_and_does_not_block_other_alerts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = {"pending": ["alert-first.txt", "alert-second.txt"]}
+            (root / "alert-first.txt").write_text("📌" * 2000)
+            (root / "alert-second.txt").write_text("next")
+            with patch.object(reporter, "OUT", root), patch.object(reporter, "STATE", root / "state.json"), \
+                    patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "synthetic", "TELEGRAM_CHAT_ID": "1"}), \
+                    patch.object(reporter.time, "time", return_value=1000) as now, \
+                    patch.object(reporter, "request", side_effect=[{"ok": True}, TimeoutError(), {"ok": True}, {"ok": True}]) as send:
+                reporter.flush(state)
+                state = reporter.state_load()
+                self.assertEqual(state["pending"], ["alert-first.txt"])
+                self.assertEqual(state["telegram_delivery"]["alert-first.txt"]["sent"], 1)
+                self.assertEqual(send.call_args.kwargs["payload"]["text"], "next")
+                reporter.flush(state)
+                self.assertEqual(send.call_count, 3)
+                now.return_value += 60
+                reporter.flush(state)
+                self.assertEqual(send.call_args.kwargs["payload"]["text"], "📌" * 50)
+                self.assertEqual(state["pending"], [])
+
+    def test_telegram_rate_limit_defers_all_messages_until_retry_time(self):
+        state = {"pending": ["alert-a.txt", "alert-b.txt"], "telegram_delivery": {
+            "alert-a.txt": {"text": "a"}, "alert-b.txt": {"text": "b"}}}
+        limit = {"ok": False, "error_code": 429, "parameters": {"retry_after": 80}}
+        with patch.object(reporter, "state_save"), patch.object(reporter.time, "time", return_value=1000) as now, \
+                patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "synthetic", "TELEGRAM_CHAT_ID": "1"}), \
+                patch.object(reporter, "request", side_effect=[limit, {"ok": True}, {"ok": True}]) as send:
+            reporter.flush(state)
+            now.return_value += 79
+            reporter.flush(state)
+            self.assertEqual(send.call_count, 1)
+            now.return_value += 1
+            reporter.flush(state)
+            self.assertEqual(state["pending"], [])
+
     def test_metric_failure_preserves_only_its_previous_alert_and_other_checks_continue(self):
         cpu = "CPU 使用率持續偏高"
         ram = "RAM 使用率超過 90%"
