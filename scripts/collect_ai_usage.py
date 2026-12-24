@@ -180,10 +180,22 @@ def render(state, now):
             groups = collections.defaultdict(list)
             for row in selected:
                 groups[row["feature"], row["provider"], row["model"]].append(row)
+            by_feature = collections.defaultdict(list)
+            for row in selected:
+                by_feature[row["feature"]].append(row)
+            if service == "evshary-monitor":
+                for feature in ("daily-summary", "incident-analysis"):
+                    if feature not in by_feature:
+                        by_feature[feature] = []
+                        groups[feature, "codex_cli", "unknown"] = []
+            result["features"] = {feature: summarize(group) for feature, group in by_feature.items()}
             for (feature, provider, model), group in groups.items():
                 detail = {**labels, "feature": feature, "provider": provider, "model": model}
-                for kind, value in summarize(group)["tokens"].items():
+                summary = summarize(group)
+                for kind, value in summary["tokens"].items():
                     metric("monitor_ai_feature_tokens", {**detail, "kind": kind}, value)
+                for kind in ("operations", "measured", "partial", "failed"):
+                    metric("monitor_ai_feature_operations", {**detail, "kind": kind}, summary[kind])
         baseline = [row for row in rows if now - 8 * DAY <= row["time"] < now - DAY]
         measured_days = {int(row["time"] // DAY) for row in baseline if row["tokens"] is not None}
         # Wait for evidence of a full historical window and several active days before comparison.

@@ -175,6 +175,75 @@ class MonitoringRegressionTests(unittest.TestCase):
         self.assertEqual(reporter.check_inventory(base, snapshot), [])
         self.assertTrue(reporter.check_inventory({**base, "containers": {name: {**worker, "exit_code": 1}}}, base))
 
+    def test_incident_cooldown_budget_and_test_containers(self):
+        state = {}
+        now = reporter.dt.datetime.fromtimestamp(2_000_000_000, reporter.TZ)
+        with patch.dict("os.environ", {"AI_INCIDENT_ENABLED": "true", "AI_INCIDENT_COOLDOWN_MINUTES": "30", "AI_INCIDENT_MAX_PER_DAY": "2"}):
+            reporter.reserve_incident(state, ["Docker 錯誤突增（5 分鐘 52 筆）", "容器重新啟動 evshary-services-e2e-123-study-1"], now)
+            self.assertEqual(len(state["incident_jobs"]), 1)
+            job = next(iter(state["incident_jobs"].values()))
+            self.assertEqual(len(job["alerts"]), 1)
+            reporter.reserve_incident(state, ["Docker 錯誤突增（5 分鐘 100 筆）"], now + reporter.dt.timedelta(minutes=5))
+            self.assertEqual(len(state["incident_jobs"]), 1)
+            reporter.reserve_incident(state, ["CPU 溫度超過 90°C"], now + reporter.dt.timedelta(minutes=5))
+            self.assertEqual(len(state["incident_jobs"]), 2)
+            reporter.reserve_incident(state, ["Ubuntu OOM 記錄（5 分鐘 1 筆）"], now + reporter.dt.timedelta(minutes=40))
+            self.assertEqual(len(state["incident_jobs"]), 2)
+
+    def test_incident_evidence_never_exports_raw_logs(self):
+        created = 2_000_000_000
+        row = {"stream": {"service": "tutoring-fixed-tunnel"}, "values": [[str(int(created*1e9)), json.dumps({"message": "QUIC timeout: no recent network activity password=SECRET raw private message"})]]}
+        def query(url, params=None, **kwargs):
+            if "query_range" in url:
+                return {"data": {"result": [row]}}
+            if "loki" in url:
+                return {"data": {"result": [{"metric": {"service": "tutoring-fixed-tunnel"}, "value": [created, "20"]}]}}
+            return {"data": {"result": [{"value": [created, "20"]}]}}
+        with patch.object(reporter, "request", side_effect=query), patch.object(reporter.time, "time", return_value=created+60):
+            facts = reporter.incident_evidence({"created": created, "alerts": ["Docker 錯誤突增"]}, {})
+        encoded = json.dumps(facts, ensure_ascii=False)
+        self.assertIn("Cloudflare Tunnel QUIC 連線逾時", encoded)
+        self.assertNotIn("SECRET", encoded)
+        self.assertNotIn("private message", encoded)
+        self.assertEqual(facts["metrics"]["cpu_percent"]["incident"], 20)
+
+    def test_incident_usage_logged_by_feature_and_displayed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "usage.jsonl"
+            path.write_text(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 10}}) + "\n")
+            with patch("builtins.print"):
+                usage = summarize_report.log_usage(path, 0, "incident-analysis")
+            self.assertEqual(usage["stage"], "incident-analysis")
+            self.assertTrue(usage["complete"])
+            lines = reporter.incident_result_lines({"alerts": ["Docker 錯誤突增"]}, {"usage": usage})
+            self.assertIn("30 Tokens", "\n".join(lines))
+            self.assertIn("未知", "\n".join(reporter.incident_result_lines({"alerts": []}, {})))
+        now = 2_000_000_000
+        record = {"id": "incident", "time": now, "feature": "incident-analysis", "provider": "codex_cli", "model": "unknown",
+                  "failed": False, "partial": False, "calls": 1, "measured_calls": 1,
+                  "tokens": {"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 10, "reasoning_output_tokens": None}}
+        report, metrics = collect_ai_usage.render({"evshary-monitor": {"up": True, "records": [record]}}, now)
+        period = report["services"]["evshary-monitor"]["periods"]["24h"]
+        self.assertEqual(period["features"]["incident-analysis"]["tokens"]["total_tokens"], 30)
+        self.assertEqual(period["features"]["daily-summary"]["operations"], 0)
+        self.assertIn('feature="incident-analysis",provider="codex_cli",model="unknown",kind="total_tokens"} 30', metrics)
+
+    def test_incident_result_is_delivered_once_and_has_tokens(self):
+        now = 2_000_000_000
+        job_id = "incident-test"
+        job = {"id": job_id, "created": now, "alerts": ["Docker 錯誤突增"], "requested": True}
+        state = {"incident_jobs": {job_id: job}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / f"result-{job_id}.json").write_text(json.dumps({"analysis": {"cause": "網路中斷", "impact": "Tunnel", "status": "已恢復", "confidence": "高", "evidence": [], "next_steps": []}, "usage": {"input_tokens": 12, "output_tokens": 3, "complete": True}}))
+            with patch.object(reporter, "AI_REQUESTS", path), patch.object(reporter, "AI_RESULTS", path), patch.object(reporter.time, "time", return_value=now+10), patch.object(reporter, "publish") as publish:
+                self.assertIsNone(reporter.advance_incidents(state, None, None, {}))
+                self.assertIsNone(reporter.advance_incidents(state, None, None, {}))
+                self.assertEqual(publish.call_count, 1)
+                self.assertEqual(publish.call_args.args[0], "analysis")
+                self.assertIn("15 Tokens", "\n".join(publish.call_args.args[2]))
+                self.assertEqual(state["incident_jobs"], {})
+
     def test_log_cursor_survives_repeated_queries(self):
         state = {}
         now = 2_000_000_000_000

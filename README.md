@@ -62,6 +62,16 @@ AI 摘要透過主機已登入的 Codex CLI 執行，由獨立的使用者 syste
 AI 僅接收結構化統計與錯誤分類，實際日誌範例保留於報告。
 請求和結果目錄分離，Reporter 對結果目錄僅有讀取權限。
 若 AI 未在期限內回覆，會使用規則摘要。可設定 `AI_SUMMARY_ENABLED=false` 停用 AI。
+
+大量錯誤、服務失敗、異常重啟、OOM、溫度及資源告警會先立即通知，再在背景
+採集事件前後的分類日誌、受影響容器狀態及資源指標，由 AI 發送可能原因、影響、
+恢復狀態、證據、信心及後續檢查。AI 只取得結構化資料與固定錯誤分類，分析結果
+保留於 `runtime/reports/analysis-*.txt`，並依即時告警設定傳送 Telegram。
+相同事件預設冷卻 30 分鐘，每 24 小時最多安排 6 次分析；可透過
+`AI_INCIDENT_COOLDOWN_MINUTES`、`AI_INCIDENT_MAX_PER_DAY` 設定，
+或設定 `AI_INCIDENT_ENABLED=false` 停用新分析。分析超時會回報無法完成。
+每次分析的實際 Token 顯示於通知中，並以 `incident-analysis` 功能計入 AI 用量
+Dashboard 與每日報告；每日摘要以 `daily-summary` 記錄。
 可設定 `TRUSTED_SSH_IPS` 與 `TRUSTED_SSH_USERS`，
 將指定來源及帳號的 public key 登入彙整至每日報告，
 其他成功登入保留即時告警。

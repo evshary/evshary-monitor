@@ -26,12 +26,12 @@ except ZoneInfoNotFoundError:
     TZ = dt.timezone(dt.timedelta(hours=8))
 
 
-def request(url, params=None, payload=None):
+def request(url, params=None, payload=None, timeout=30):
     if params:
         url += "?" + urlencode(params)
     data = json.dumps(payload).encode() if payload is not None else None
     req = Request(url, data=data, headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=30) as response:
+    with urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -115,7 +115,7 @@ def publish(kind, title, lines, state):
     path = OUT / f"{kind}-{stamp}.txt"
     path.write_text(body + "\n")
     print(json.dumps({"kind": kind, "text": body}, ensure_ascii=False), flush=True)
-    if kind != "alert" or telegram_alerts_enabled():
+    if kind not in {"alert", "analysis"} or telegram_alerts_enabled():
         state.setdefault("pending", []).append(path.name)
 
 
@@ -123,8 +123,8 @@ def flush(state):
     if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
         state["pending"] = []
         return
-    for filename in sorted(state.get("pending", []), key=lambda item: not item.startswith("alert-"))[:10]:
-        if filename.startswith("alert-") and not telegram_alerts_enabled():
+    for filename in sorted(state.get("pending", []), key=lambda item: not item.startswith(("alert-", "analysis-")))[:10]:
+        if filename.startswith(("alert-", "analysis-")) and not telegram_alerts_enabled():
             state["pending"].remove(filename)
             state_save(state)
             continue
@@ -626,6 +626,217 @@ def error_section(categories, current):
     return lines, facts
 
 
+INCIDENT_PREFIXES = (
+    "Docker 錯誤突增", "Ubuntu OOM 記錄", "容器重新啟動 ", "容器健康檢查失敗 ",
+    "systemd 服務失敗 ", "CPU 溫度超過", "CPU 使用率持續偏高", "RAM 使用率超過",
+    "根磁碟使用率超過", "監控採集目標離線", "5 分鐘未收到 Ubuntu 採集心跳",
+    "課輔備份或服務恢復失敗", "課輔備份超過", "課輔自動備份或監控紀錄失敗",
+)
+INCIDENT_TTL = 360
+
+
+def incident_enabled():
+    return os.getenv("AI_INCIDENT_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
+
+
+def incident_triggers(alerts):
+    result = {}
+    for alert in alerts:
+        if prefix := next((part for part in INCIDENT_PREFIXES if alert.startswith(part)), None):
+            if prefix.endswith(" ") and is_test_service(alert[len(prefix):]):
+                continue
+            key = alert if prefix.endswith(" ") else prefix
+            result[redact(key, 140)] = redact(alert, 160)
+    return result
+
+
+def reserve_incident(state, alerts, now):
+    if not incident_enabled():
+        return
+    created = now.timestamp()
+    cooldown = max(60, int(os.getenv("AI_INCIDENT_COOLDOWN_MINUTES", "30")) * 60)
+    daily_limit = max(0, int(os.getenv("AI_INCIDENT_MAX_PER_DAY", "6")))
+    history = [row for row in state.get("incident_history", []) if created - row["time"] < max(86400, cooldown)]
+    state["incident_history"] = history
+    triggers = incident_triggers(alerts)
+    recent = {key for row in history if created - row["time"] < cooldown for key in row["keys"]}
+    triggers = {key: value for key, value in triggers.items() if key not in recent}
+    jobs = state.setdefault("incident_jobs", {})
+    if not triggers or len(jobs) >= 3 or sum(created - row["time"] < 86400 for row in history) >= daily_limit:
+        return
+    job_id = "incident-" + now.strftime("%Y%m%d-%H%M%S-%f")
+    jobs[job_id] = {"id": job_id, "created": created, "alerts": list(triggers.values()), "requested": False}
+    history.append({"time": created, "keys": list(triggers)})
+
+
+def incident_category(message):
+    # Only fixed operational categories leave the monitoring container.
+    patterns = (
+        (r"(?i)CTRL-EVENT-DISCONNECTED|supplicant interface state:.*(?:-> disconnected)", "Wi-Fi 斷線"),
+        (r"(?i)ssid-not-found|authentication.*timed out", "找不到 Wi-Fi 或驗證逾時"),
+        (r"(?i)CTRL-EVENT-CONNECTED|Activation: successful", "Wi-Fi 已重新連線"),
+        (r"(?i)Registered tunnel connection", "Cloudflare Tunnel 連線已註冊"),
+        (r"(?i)(?:QUIC|datagram manager).*timeout|timeout: no recent network activity", "Cloudflare Tunnel QUIC 連線逾時"),
+        (r"(?i)Failed to dial.*(?:QUIC|edge)", "Cloudflare Tunnel 無法連線至邊緣節點"),
+        (r"(?i)out of memory|oom-kill|killed process", "記憶體不足或 OOM"),
+        (r"(?i)ingestion rate limit exceeded", "Loki 日誌寫入速率限制"),
+        (r"(?i)failed to start|Failed with result", "systemd 服務失敗"),
+        (r"(?i)network is unreachable|no route to host", "網路無法連線"),
+        (r"(?i)DNS.*(?:timed? out|timeout|failed)", "DNS 查詢失敗"),
+        (r"(?i)duplicate key value violates unique constraint", "資料庫唯一鍵衝突"),
+        (r"(?i)connection refused", "連線遭拒"),
+        (r"(?i)timed? out|timeout", "連線或操作逾時"),
+    )
+    return next((label for pattern, label in patterns if re.search(pattern, message)), "其他錯誤或事件")
+
+
+def incident_service(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.@-]{1,100}", value) else "unknown"
+
+
+def incident_evidence(job, snapshot):
+    begin = max(0, job["created"] - 600)
+    end = min(time.time(), job["created"] + 180)
+    facts = {"incident_time": dt.datetime.fromtimestamp(job["created"], TZ).isoformat(),
+             "window_start": dt.datetime.fromtimestamp(begin, TZ).isoformat(),
+             "window_end": dt.datetime.fromtimestamp(end, TZ).isoformat(),
+             "alerts": job["alerts"], "error_counts": [], "events": [], "containers": [], "metrics": {},
+             "container_snapshot_at": dt.datetime.fromtimestamp(snapshot["time"], TZ).isoformat() if snapshot and snapshot.get("time") else None,
+             "unavailable": []}
+
+    def sample(selector, pattern, limit=80):
+        rows = request("http://loki:3100/loki/api/v1/query_range", {
+            "query": selector + " |~ " + json.dumps(pattern), "start": int(begin * 1e9),
+            "end": int(end * 1e9), "limit": limit, "direction": "backward",
+        }, timeout=6)["data"]["result"]
+        grouped = {}
+        for row in rows:
+            service = incident_service(row["stream"].get("service"))
+            for timestamp, line in row["values"]:
+                category = incident_category(str(log_message(line)))
+                key = (service, category)
+                t = int(timestamp)
+                event = grouped.setdefault(key, {"service": service, "category": category, "sample_count": 0,
+                                                 "first": t, "last": t})
+                event["sample_count"] += 1
+                event["first"] = min(event["first"], t)
+                event["last"] = max(event["last"], t)
+        for event in grouped.values():
+            for field in ("first", "last"):
+                event[field] = dt.datetime.fromtimestamp(event[field] / 1e9, TZ).strftime("%H:%M:%S")
+        return sorted(grouped.values(), key=lambda item: item["sample_count"], reverse=True)[:20]
+
+    try:
+        duration = max(1, int(end - begin))
+        query_string = f'sum by(service)(count_over_time({DOCKER} |~ {json.dumps(ERROR)} [{duration}s]))'
+        rows = request("http://loki:3100/loki/api/v1/query", {"query": query_string, "time": int(end * 1e9)}, timeout=6)["data"]["result"]
+        for row in sorted(rows, key=lambda item: float(item["value"][1]), reverse=True)[:6]:
+            service = incident_service(row["metric"].get("service"))
+            facts["error_counts"].append({"service": service, "count": int(float(row["value"][1])), "test": is_test_service(service)})
+            try:
+                facts["events"].extend(sample('{source="docker",service=' + json.dumps(service) + '}', ERROR, 15))
+            except Exception:
+                facts["unavailable"].append("Docker 分類：" + service)
+    except Exception:
+        facts["unavailable"].append("Docker 錯誤統計")
+    checks = [
+        (JOURNAL, r"(?i)CTRL-EVENT-DISCONNECTED|CTRL-EVENT-CONNECTED|ssid-not-found|authentication.*timed out|Activation: successful|supplicant interface state:.*-> disconnected|oom-kill|out of memory|Failed with result", "主機網路及服務事件"),
+        (DOCKER, r"Registered tunnel connection", "Tunnel 恢復事件"),
+    ]
+    for selector, pattern, label in checks:
+        try:
+            facts["events"].extend(sample(selector, pattern))
+        except Exception:
+            facts["unavailable"].append(label)
+    active_services = {entry["service"] for entry in facts["error_counts"]}
+    for name, row in (snapshot or {}).get("containers", {}).items():
+        if name in active_services or any(name in alert for alert in job["alerts"]) or row.get("health") == "unhealthy":
+            facts["containers"].append({"service": incident_service(name), "state": incident_service(row.get("state")),
+                                        "health": incident_service(row.get("health")), "restarts": row.get("restarts"),
+                                        "exit_code": row.get("exit_code"), "oom": bool(row.get("oom")), "test": is_test_service(name)})
+    facts["containers"] = facts["containers"][:20]
+    metrics = {
+        "cpu_percent": '100*(1-avg(rate(node_cpu_seconds_total{mode="idle"}[1m])))',
+        "ram_percent": '100*(1-node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)',
+        "peak_cpu_temperature_5m": 'max(max_over_time(node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}[5m]))',
+    }
+    for name, expression in metrics.items():
+        try:
+            values = {}
+            for tag, timestamp in (("incident", job["created"]), ("followup", end)):
+                data = request("http://prometheus:9090/api/v1/query", {"query": expression, "time": timestamp}, timeout=5)["data"]["result"]
+                value = number(data)
+                values[tag] = round(value, 1) if value is not None else None
+            facts["metrics"][name] = values
+        except Exception:
+            facts["unavailable"].append(name)
+    return facts
+
+
+def incident_result_lines(job, result):
+    lines = ["原始告警：" + "；".join(job["alerts"])]
+    if isinstance(result.get("analysis"), dict):
+        analysis = result["analysis"]
+        for key, label in (("cause", "可能原因"), ("impact", "影響"), ("status", "目前狀態"), ("confidence", "信心")):
+            lines.append(f"• {label}：{redact(analysis.get(key, '未知'), 240)}")
+        for key, label in (("evidence", "依據"), ("next_steps", "後續檢查")):
+            for item in analysis.get(key, [])[:3]:
+                lines.append(f"• {label}：{redact(item, 200)}")
+    else:
+        lines.append("AI 未能完成分析，請參考原始告警及 Grafana 日誌。")
+    usage = result.get("usage", {})
+    input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
+    if type(input_tokens) is int and type(output_tokens) is int:
+        partial = "（部分紀錄）" if usage.get("complete") is not True else ""
+        lines.append(f"• 本次 AI 用量：{input_tokens + output_tokens:,} Tokens（Input {input_tokens:,} · Output {output_tokens:,}）{partial}")
+    else:
+        lines.append("• 本次 AI 用量：未知")
+    return lines
+
+
+def advance_incidents(state, executor, pending_future, current):
+    now = time.time()
+    jobs = state.get("incident_jobs", {})
+    for job_id, job in list(jobs.items()):
+        request_path = AI_REQUESTS / f"request-{job_id}.json"
+        result_path = AI_RESULTS / f"result-{job_id}.json"
+        if result_path.exists() or now - job["created"] >= INCIDENT_TTL:
+            try:
+                result = json.loads(result_path.read_text()) if result_path.exists() else {}
+            except (OSError, ValueError):
+                result = {}
+            publish("analysis", f"🤖 AI 異常分析｜{dt.datetime.fromtimestamp(job['created'], TZ):%Y-%m-%d %H:%M}", incident_result_lines(job, result), state)
+            request_path.unlink(missing_ok=True)
+            del jobs[job_id]
+    if pending_future is not None and pending_future[1].done():
+        job_id, future = pending_future
+        pending_future = None
+        if job_id in jobs:
+            job = jobs[job_id]
+            try:
+                facts = future.result()
+            except Exception:
+                facts = {"alerts": job["alerts"], "unavailable": ["事件證據採集"]}
+            path = AI_REQUESTS / f"request-{job_id}.json"
+            result_path = AI_RESULTS / f"result-{job_id}.json"
+            if not path.exists() and not result_path.exists():
+                try:
+                    write_json(path, {"kind": "incident-analysis", "facts": facts, "expires": job["created"] + INCIDENT_TTL})
+                except OSError:
+                    publish("analysis", "🤖 AI 異常分析（無法排程）", incident_result_lines(job, {}), state)
+                    del jobs[job_id]
+            job["requested"] = True
+    if pending_future is None:
+        for job_id, job in jobs.items():
+            path = AI_REQUESTS / f"request-{job_id}.json"
+            if path.exists():
+                job["requested"] = True
+            if not job["requested"] and now - job["created"] >= 120:
+                pending_future = (job_id, executor.submit(incident_evidence, job, current))
+                break
+    return pending_future
+
+
 def ai_usage_summary():
     path = Path("/inventory/ai_usage.json")
     try:
@@ -654,6 +865,13 @@ def ai_usage_summary():
         lines.append(f"  Input {fmt_token('input_tokens')} · Cached {fmt_token('cached_input_tokens')} · Output {fmt_token('output_tokens')} · 合計 {fmt_token('total_tokens')}")
         if tokens.get("reasoning_output_tokens") is not None:
             lines.append(f"  已知 Reasoning Output {fmt_token('reasoning_output_tokens')}")
+        if service == "evshary-monitor":
+            for feature, title in (("daily-summary", "每日摘要"), ("incident-analysis", "異常分析")):
+                detail = usage.get("features", {}).get(feature)
+                if detail is not None:
+                    total = detail["tokens"].get("total_tokens")
+                    value = f"{total:,}" if total is not None else "未知"
+                    lines.append(f"  {title}：{detail['operations']} 次 · {value} Tokens")
         facts[service] = {"up": data["up"], **usage}
     return lines, facts
 
@@ -817,6 +1035,8 @@ def main():
     state = state_load()
     executor = ThreadPoolExecutor(max_workers=1)
     draft_future = None
+    incident_executor = ThreadPoolExecutor(max_workers=1)
+    incident_future = None
     while True:
         now = dt.datetime.now(TZ)
         alerts = []
@@ -868,6 +1088,8 @@ def main():
         state["health_errors"] = errors
         if alerts:
             publish("alert", f"⚠️ 伺服器異常 {now:%Y-%m-%d %H:%M}", alerts, state)
+            reserve_incident(state, alerts, now)
+        incident_future = advance_incidents(state, incident_executor, incident_future, current or state.get("inventory"))
         if current is not None and draft_future is None and not state.get("daily_draft") and (
             "--report-now" in sys.argv or (
                 now.hour >= int(os.getenv("REPORT_HOUR", "9")) and state.get("report_date") != str(now.date())
