@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Collect host inventory using the unprivileged user's existing access."""
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
 from pathlib import Path
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from boot_state import read_boot
 
@@ -76,7 +79,7 @@ def backup_runs():
     path = ROOT.parent / "tutoring_website/.runtime/backup-monitor.json"
     try:
         records = json.loads(path.read_text())["runs"]
-        return [record for record in records if record["start"] >= time.time() - 86400
+        return [record for record in records if record["start"] >= time.time() - 7 * 86400
                 and isinstance(record.get("id"), str) and record.get("status") in {"running", "success", "failed"}
                 and isinstance(record.get("containers"), dict)]
     except FileNotFoundError:
@@ -84,6 +87,76 @@ def backup_runs():
     except (OSError, ValueError, KeyError, TypeError):
         # An unreadable maintenance record cannot justify suppressing alerts.
         return []
+
+
+def backup_successes(runs):
+    # The tutoring snapshot can be complete even if restarting a service failed.
+    tutoring = max((row.get("snapshot_at", row.get("end", 0)) for row in runs
+                    if row.get("snapshot_at") or row["status"] == "success"), default=0)
+    try:
+        output = run("journalctl", "--user", "-u", "evshary-services-backup.service",
+                     "--since", "7 days ago", "--grep", "^Finished ", "--no-pager",
+                     "-n", "1", "-o", "json", "--output-fields=__REALTIME_TIMESTAMP")
+        services = int(json.loads(output)["__REALTIME_TIMESTAMP"]) / 1e6 if output.strip() else 0
+    except subprocess.CalledProcessError as exc:
+        services = 0 if exc.returncode == 1 and not exc.output else None
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        services = None
+    return {"課輔": tutoring, "evshary-services": services}
+
+
+PROBES = {
+    "tutoring-proxy-1": ("tutoring.evshary.com", "/health/ready", 80),
+    "tutoring-development-gateway-1": ("dev-tutoring.evshary.com", "/", 80),
+    "evshary-services-gateway-1": ("services.evshary.com", "/", 80),
+    "tutoring-fixed-tunnel": ("", "/ready", 20241),
+    "evshary-services-cloudflared-1": ("", "/ready", 20241),
+}
+
+
+def probe(name, address):
+    host, path, port = PROBES[name]
+    connection = http.client.HTTPConnection(address, port, timeout=2)
+    try:
+        headers = {"Host": host, "X-Forwarded-Proto": "https"} if host else {}
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        if name == "tutoring-development-gateway-1":
+            location = urlsplit(response.getheader("Location", ""))
+            if response.status == 302 and not location.netloc and location.path == "/dev/access/":
+                return "ok"
+        elif name == "evshary-services-gateway-1":
+            location = urlsplit(response.getheader("Location", ""))
+            if (response.status == 302 and location.scheme == "https"
+                    and location.hostname == "accounts.google.com" and location.path == "/o/oauth2/auth"):
+                return "ok"
+        elif response.status == 200:
+            return "ok"
+        return f"HTTP {response.status}"
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        return type(exc).__name__
+    finally:
+        connection.close()
+
+
+def service_probes(containers):
+    results = {}
+    for name in PROBES:
+        row = containers.get(name)
+        if not row or row["state"] != "running":
+            results[name] = "未運行"
+            continue
+        try:
+            if name == "tutoring-fixed-tunnel":
+                address = "127.0.0.1"
+            else:
+                addresses = run("docker", "inspect", "-f",
+                                "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}", row["id"])
+                address = str(ipaddress.IPv4Address(addresses.split()[0]))
+            results[name] = probe(name, address)
+        except (IndexError, KeyError, ValueError, OSError, subprocess.SubprocessError):
+            results[name] = "無法取得容器位址"
+    return results
 
 
 def deployment_runs():
@@ -241,8 +314,11 @@ def collect():
         security_updates = sum("[upgradable from:" in line and re.search(r"/[^ ]*-security", line) is not None for line in upgrades)
     except subprocess.SubprocessError:
         pending_updates = security_updates = None
+    probes = service_probes(containers)
+    runs = backup_runs()
     result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
-              "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": backup_runs(), "deployment_runs": deployment_runs(),
+              "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": runs, "deployment_runs": deployment_runs(),
+              "probes": probes, "backup_successes": backup_successes(runs),
               "container_sampled_at": container_sampled_at, "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:

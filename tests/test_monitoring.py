@@ -330,6 +330,21 @@ class MonitoringRegressionTests(unittest.TestCase):
         migrate = {**web, "service": "migrate", "state": "exited", "health": "none"}
         self.assertEqual(track_deploy.deployment_failures(before, {**before, "m": migrate}, {"web"}, {"migrate"}), [])
 
+    def test_probe_deduplication_maintenance_and_backup_freshness(self):
+        state = {}
+        now = 2_000_000_000
+        current = {"time": now, "probes": {"tutoring-proxy-1": "HTTP 503", "tutoring-fixed-tunnel": "HTTP 503"},
+                   "backup_runs": [{"start": now, "status": "running"}],
+                   "backup_successes": {"課輔": now - 27 * 3600, "evshary-services": now}}
+        self.assertEqual([a.kind for a in reporter.service_alerts(current, state)], ["backup_freshness"])
+        self.assertEqual(reporter.service_alerts(current, state), [])
+        self.assertEqual(reporter.service_alerts({**current, "time": now + 60}, state), [])
+        alerts = reporter.service_alerts({**current, "time": now + 120}, state)
+        self.assertEqual([a.service for a in alerts], ["tutoring-fixed-tunnel"])
+        self.assertEqual(reporter.service_alerts({**current, "time": now + 180}, state), [])
+        reporter.service_alerts({**current, "time": now + 240, "probes": {"tutoring-fixed-tunnel": "ok"}}, state)
+        self.assertEqual(state["probe_failures"], {})
+
     def test_boot_grace_groups_expected_startup_but_preserves_security(self):
         state = {"boot_id": "previous", "inventory": {"containers": {
             "tutoring-web-1": {"state": "running", "restart_policy": "unless-stopped"},

@@ -183,7 +183,8 @@ def routine_summary(current):
             lines.append(f"  {service.removeprefix('user:')}：啟動 {starts} 次，正常停止 {stops} 次，失敗紀錄 {failures} 筆，目前 {state}")
     events = Counter(event["action"] for event in current.get("news_events", []))
     lines.append(f"  新聞下載容器：建立 {events['create']} 次，移除 {events['destroy']} 次")
-    backup = Counter(run["status"] for run in current.get("backup_runs", []))
+    backup = Counter(run["status"] for run in current.get("backup_runs", [])
+                     if run["start"] >= current.get("time", time.time()) - 86400)
     lines.append(f"  課輔備份：完成 {backup['success']} 次，失敗 {backup['failed']} 次，進行中 {backup['running']} 次")
     deployments = Counter((run["project"], run["status"]) for run in current.get("deployment_runs", []))
     for project in sorted({project for project, _ in deployments}):
@@ -256,6 +257,8 @@ def backup_alerts(current, previous):
     now = current.get("time", time.time())
     old_time = previous.get("time", 0)
     for run in current.get("backup_runs", []):
+        if run["start"] < now - 86400:
+            continue
         old = old_runs.get(run["id"], {})
         if run["status"] == "failed" and old.get("status") != "failed":
             alerts.append("課輔備份或服務恢復失敗")
@@ -266,6 +269,36 @@ def backup_alerts(current, previous):
 
 
 DEPLOYMENT_MAX_SECONDS = 1800
+
+
+def service_alerts(current, state):
+    now = current["time"]
+    if state.get("probe_sample") == now:
+        return []
+    state["probe_sample"] = now
+    alerts = []
+    failures = state.setdefault("probe_failures", {})
+    maintenance = any(run["status"] == "running" and run["start"] <= now <= run["start"] + BACKUP_MAX_SECONDS
+                      for run in current.get("backup_runs", []))
+    for name, result in current.get("probes", {}).items():
+        if result == "ok" or (maintenance and name == "tutoring-proxy-1" and result == "HTTP 503"):
+            failures.pop(name, None)
+            continue
+        failures[name] = failures.get(name, 0) + 1
+        if failures[name] == 3:
+            alerts.append(Alert(f"服務探測連續 3 次失敗 {name}（{result}）", "probe", name, analyze=True,
+                                boot_group="監控與服務初始化"))
+    overdue = {}
+    for service, last in current.get("backup_successes", {}).items():
+        if last is None:
+            overdue[service] = "無法讀取上次成功備份時間"
+        elif not last or now - last > 26 * 3600 or last > now:
+            overdue[service] = "超過 26 小時未確認成功備份"
+    for service, reason in overdue.items():
+        if state.get("overdue_backups", {}).get(service) != reason:
+            alerts.append(Alert(f"{service} {reason}", "backup_freshness", service))
+    state["overdue_backups"] = overdue
+    return alerts
 
 
 def deployment_transition(old, container, current, previous):
@@ -1377,6 +1410,7 @@ def main():
         def inventory_check(working):
             current = inventory()
             changes = check_inventory(current, working.get("inventory"))
+            changes += service_alerts(current, working)
             changes += crowdsec_alerts(current, working)
             if current["crowdsec"] is None and not working.get("crowdsec_unavailable"):
                 changes.append("CrowdSec 安全事件暫時無法讀取")
