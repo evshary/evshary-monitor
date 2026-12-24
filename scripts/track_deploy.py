@@ -49,22 +49,40 @@ def write_record(path, record):
         temporary.unlink(missing_ok=True)
 
 
-def changed_after(before, after):
-    return {cid: row for cid, row in after.items() if cid not in before or before[cid]["started"] != row["started"]}
+def deployment_failures(before, after, expected, one_shots):
+    running = {row["service"] for row in after.values() if row["state"] == "running"}
+    present = {row["service"] for row in after.values()}
+    failures = (set(expected) - running) | (set(one_shots) - present)
+    for cid, row in after.items():
+        service = row["service"]
+        prior = before.get(cid, {})
+        if service not in expected and service not in one_shots and row == prior:
+            continue
+        completed = service in one_shots and row["state"] == "exited"
+        ready = service not in one_shots and row["state"] == "running" and row["health"] in {"none", "healthy"}
+        if (not (completed or ready) or row["oom"] or row["exit_code"] != 0
+                or row["restarts"] > prior.get("restarts", 0)):
+            failures.add(service)
+    return sorted(failures)
 
 
-def healthy(row):
-    return (not row["oom"] and row["exit_code"] == 0
-            and (row["state"] == "running" and row["health"] in {"none", "healthy"} or row["state"] == "exited"))
-
-
-def deploy(project, services, command):
+def deploy(project, services, command, one_shots=()):
     identifier = uuid.uuid4().hex
     path = DIRECTORY / (identifier + ".json")
     record = {"id": identifier, "project": project, "services": list(services), "start": time.time(), "status": "running"}
     try:
         DIRECTORY.mkdir(parents=True, exist_ok=True, mode=0o700)
         record["before"] = snapshot(project, services)
+        expected = set(services)
+        if not expected and "up" in command and "compose" in command:
+            config = command[:command.index("up")] + ["config", "--services"]
+            expected.update(subprocess.check_output(config, text=True, stderr=subprocess.PIPE, timeout=20).splitlines())
+        if "--remove-orphans" not in command:
+            expected.update(row["service"] for row in record["before"].values() if row["state"] == "running")
+        expected.difference_update(one_shots)
+        record["expected"] = sorted(expected)
+        record["one_shots"] = list(one_shots)
+        record["remove_orphans"] = "--remove-orphans" in command
         write_record(path, record)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         print("Deployment monitoring unavailable; running command without classification", file=sys.stderr)
@@ -72,20 +90,19 @@ def deploy(project, services, command):
     code = 1
     try:
         code = subprocess.call(command)
-        return code
     finally:
         status = "failed"
         try:
             after = snapshot(project, services)
             deadline = min(record["start"] + MAX_DURATION, time.time() + 90)
-            while code == 0 and any(row["health"] == "starting" for row in changed_after(record["before"], after).values()) and time.time() < deadline:
+            while code == 0 and time.time() < deadline and any(
+                    row["health"] == "starting" or (row["service"] in one_shots and row["state"] == "running")
+                    for row in after.values()):
                 time.sleep(3)
                 after = snapshot(project, services)
             record["after"] = after
-            previously_running = {row["service"] for row in record["before"].values() if row["state"] == "running"}
-            if code == 0 and all(healthy(row) and row["restarts"] <= record["before"].get(cid, {}).get("restarts", 0)
-                                 and (row["state"] == "running" or row["service"] not in previously_running)
-                                 for cid, row in changed_after(record["before"], after).items()):
+            record["failures"] = deployment_failures(record["before"], after, expected, one_shots)
+            if code == 0 and expected and not record["failures"]:
                 status = "success"
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             print("Deployment inventory verification failed", file=sys.stderr)
@@ -94,20 +111,27 @@ def deploy(project, services, command):
             write_record(path, record)
         except OSError:
             print("Deployment monitoring result could not be saved", file=sys.stderr)
+    if code == 0 and status != "success":
+        failed = ", ".join(record.get("failures", []))
+        print("Deployment verification failed" + (": " + failed if failed else ""), file=sys.stderr)
+        return 1
+    return code
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
     parser.add_argument("--service", action="append", default=[])
+    parser.add_argument("--one-shot", action="append", default=[])
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.project) or any(not re.fullmatch(r"[a-zA-Z0-9_.-]+", s) for s in args.service):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.project) or any(
+            not re.fullmatch(r"[a-zA-Z0-9_.-]+", s) for s in args.service + args.one_shot):
         parser.error("Invalid Compose project or service")
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("Deployment command required")
-    return deploy(args.project, args.service, command)
+    return deploy(args.project, args.service, command, args.one_shot)
 
 
 if __name__ == "__main__":

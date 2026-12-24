@@ -288,7 +288,14 @@ def deployment_transition(old, container, current, previous):
         old_id = old.get("id") if old else None
         new_id = container.get("id") if container else None
         if not container:
-            if old_id in before and (run["status"] == "running" or old_id not in after):
+            if old_id not in before or old_id in after:
+                continue
+            if run["status"] == "running":
+                return True
+            replaced = any(target["service"] == row["service"] and target["state"] == "running"
+                           for target in after.values())
+            orphan = run.get("remove_orphans") and row["service"] not in run.get("expected", [])
+            if replaced or orphan:
                 return True
             continue
         if old and old.get("id") == new_id and old.get("restarts", 0) != container.get("restarts", 0):
@@ -300,7 +307,9 @@ def deployment_transition(old, container, current, previous):
             target = after.get(new_id)
             prior = before.get(new_id, {})
             changed = target is not None and (not prior or prior.get("started") != target.get("started") or prior.get("state") != target.get("state"))
-            if changed and target.get("started") == container.get("started") and target.get("state") == container.get("state"):
+            expected_state = "exited" if row["service"] in run.get("one_shots", []) else "running"
+            if (changed and target["state"] == expected_state and target.get("started") == container.get("started")
+                    and container.get("state") == expected_state):
                 if old_id is None or old_id in before or old_id in after:
                     return True
             continue
@@ -319,7 +328,9 @@ def deployment_alerts(current, previous):
     for run in current.get("deployment_runs", []):
         old = old_runs.get(run["id"], {})
         if run["status"] == "failed" and old.get("status") != "failed":
-            alerts.append(f"部署失敗 {run['project']}")
+            services = ", ".join(run.get("failures", []))
+            alerts.append(Alert(f"部署失敗 {run['project']}" + (f"（未就緒：{services}）" if services else ""),
+                                "deployment_failed", run["project"], analyze=True))
         if run["status"] == "running" and now - run["start"] > DEPLOYMENT_MAX_SECONDS:
             if old.get("status") != "running" or (previous or {}).get("time", 0) - run["start"] <= DEPLOYMENT_MAX_SECONDS:
                 alerts.append(f"部署超過 30 分鐘尚未完成 {run['project']}")

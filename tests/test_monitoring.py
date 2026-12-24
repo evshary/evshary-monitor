@@ -311,6 +311,25 @@ class MonitoringRegressionTests(unittest.TestCase):
                 self.assertEqual(track_deploy.deploy("evshary-services", ["news"], ["synthetic"]), 1)
             self.assertEqual({json.loads(p.read_text())["status"] for p in path.glob("*.json")}, {"success", "failed"})
 
+    def test_deploy_requires_running_services_even_when_command_succeeded(self):
+        web = {"service": "web", "id": "web", "project": "tutoring", "state": "running",
+               "health": "healthy", "started": "old", "exit_code": 0, "oom": False, "restarts": 0}
+        before = {"web": web}
+        for after in ({}, {"web": {**web, "state": "exited"}}):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                with patch.object(track_deploy, "DIRECTORY", path), \
+                        patch.object(track_deploy, "snapshot", side_effect=[before, after]), \
+                        patch.object(track_deploy.subprocess, "call", return_value=0):
+                    self.assertEqual(track_deploy.deploy("tutoring", [], ["synthetic"]), 1)
+                run = json.loads(next(path.glob("*.json")).read_text())
+                self.assertEqual(run["status"], "failed")
+                self.assertEqual(run["failures"], ["web"])
+                current = {"time": run["end"], "deployment_runs": [{**run, "status": "success"}]}
+                self.assertFalse(reporter.deployment_transition(web, after.get("web"), current, {}))
+        migrate = {**web, "service": "migrate", "state": "exited", "health": "none"}
+        self.assertEqual(track_deploy.deployment_failures(before, {**before, "m": migrate}, {"web"}, {"migrate"}), [])
+
     def test_boot_grace_groups_expected_startup_but_preserves_security(self):
         state = {"boot_id": "previous", "inventory": {"containers": {
             "tutoring-web-1": {"state": "running", "restart_policy": "unless-stopped"},
