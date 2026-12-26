@@ -139,7 +139,43 @@ def probe(name, address):
         connection.close()
 
 
-def service_probes(containers):
+def video_endpoint(port, path, content_type=None):
+    connection = http.client.HTTPConnection("100.101.102.2", port, timeout=2)
+    try:
+        # Baserow returns a two-byte health response. Check media and indexes by headers only.
+        connection.request("HEAD" if content_type else "GET", path)
+        response = connection.getresponse()
+        if response.status != 200:
+            return f"{path} HTTP {response.status}"
+        if not content_type:
+            return "ok" if response.read(3) == b"OK" else "Baserow 健康回應異常"
+        if response.getheader("Content-Type", "").split(";")[0] != content_type:
+            return f"{path} 內容類型異常"
+        if int(response.getheader("Content-Length", "0")) <= 0:
+            return f"{path} 檔案為空"
+        return "ok"
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        return f"{path} {type(exc).__name__}"
+    finally:
+        connection.close()
+
+
+def video_probes(containers, services):
+    baserow = "tzuchi-video-catalog-baserow-1"
+    results = {baserow: "未運行"}
+    if containers.get(baserow, {}).get("state") == "running":
+        results[baserow] = video_endpoint(8090, "/api/_health/")
+    for unit, port, path, content_type in (
+            ("tzuchi-preview.service", 8091, "/episode.mp4", "video/mp4"),
+            ("video-mkdocs.service", 8092, "/search/search_index.json", "application/json")):
+        if "user:" + unit not in services:
+            continue
+        result = video_endpoint(port, "/", "text/html")
+        results[unit] = video_endpoint(port, path, content_type) if result == "ok" else result
+    return results
+
+
+def service_probes(containers, services):
     results = {}
     for name in PROBES:
         row = containers.get(name)
@@ -156,6 +192,7 @@ def service_probes(containers):
             results[name] = probe(name, address)
         except (IndexError, KeyError, ValueError, OSError, subprocess.SubprocessError):
             results[name] = "無法取得容器位址"
+    results.update(video_probes(containers, services))
     return results
 
 
@@ -333,7 +370,7 @@ def collect():
         security_updates = sum("[upgradable from:" in line and re.search(r"/[^ ]*-security", line) is not None for line in upgrades)
     except subprocess.SubprocessError:
         pending_updates = security_updates = None
-    probes = service_probes(containers)
+    probes = service_probes(containers, services)
     runs = backup_runs()
     result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": runs, "deployment_runs": deployment_runs(),

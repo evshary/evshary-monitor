@@ -210,11 +210,19 @@ def inventory():
     return result
 
 
+VIDEO_SERVICES = {
+    "tzuchi-video-catalog-baserow-1": "影片素材庫 Baserow",
+    "tzuchi-preview.service": "影片預覽",
+    "video-mkdocs.service": "影片文件站",
+}
+
+
 def routine_services():
-    return {name.strip() for name in os.getenv(
+    configured = {name.strip() for name in os.getenv(
         "ROUTINE_SYSTEMD_SERVICES",
         "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service,NetworkManager-dispatcher.service,user:evshary-services-backup.service",
     ).split(",") if name.strip()}
+    return configured | {"user:" + name for name in VIDEO_SERVICES if name.endswith(".service")}
 
 
 class Alert(str):
@@ -342,15 +350,18 @@ def service_alerts(current, state):
     state["probe_sample"] = now
     alerts = []
     failures = state.setdefault("probe_failures", {})
+    probes = current.get("probes", {})
+    for name in failures.keys() - probes.keys():
+        del failures[name]
     maintenance = any(run["status"] == "running" and run["start"] <= now <= run["start"] + BACKUP_MAX_SECONDS
                       for run in current.get("backup_runs", []))
-    for name, result in current.get("probes", {}).items():
+    for name, result in probes.items():
         if result == "ok" or (maintenance and name == "tutoring-proxy-1" and result == "HTTP 503"):
             failures.pop(name, None)
             continue
         failures[name] = failures.get(name, 0) + 1
         if failures[name] == 3:
-            alerts.append(Alert(f"服務探測連續 3 次失敗 {name}（{result}）", "probe", name, analyze=True,
+            alerts.append(Alert(f"服務探測連續 3 次失敗 {name}（{result}）", "probe", name, analyze=not name.endswith(".service"),
                                 boot_group="監控與服務初始化"))
     overdue = {}
     for service, last in current.get("backup_successes", {}).items():
@@ -1098,6 +1109,7 @@ def display_name(name):
         "evshary-services-gateway-1": "services 登入入口", "evshary-services-news-1": "新聞",
         "evshary-services-study-1": "學習服務", "evshary-services-auth-1": "services 登入驗證",
         "evshary-services-timer-1": "計時器", "evshary-services-portal-1": "services 首頁",
+        **VIDEO_SERVICES,
     }
     return names.get(name, name)
 
@@ -1745,6 +1757,9 @@ def daily_brief(draft, current):
         lines.append("其餘項目見本機報告。")
     if checks:
         lines.append(f"入口與 Tunnel｜{sum(v == 'ok' for v in checks.values())}/{len(checks)} 項通過")
+        video = [label for name, label in VIDEO_SERVICES.items() if name in checks]
+        if video:
+            lines.append("影片服務｜" + " · ".join(video))
     backups = []
     for service, stamp in current.get("backup_successes", {}).items():
         value = dt.datetime.fromtimestamp(stamp, TZ).strftime("%m/%d %H:%M") if stamp else "待確認"

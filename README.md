@@ -130,6 +130,13 @@ Reporter 持久保存 Linux Boot ID，並以開機 uptime 辨識前五分鐘的�
 使用 `../evshary-video/catalog/compose.yml` 與既有資料卷重建該容器。舊版專案路徑
 `../video/catalog` 仍可使用。其他啟動失敗維持告警。
 
+## 影片服務
+
+主機透過 Tailscale IP 檢查 Baserow 的 `/api/_health/`，並在預覽和文件站運行時
+檢查各自的首頁、`/episode.mp4` 和 `/search/search_index.json`。影片和索引使用
+HEAD 檢查內容類型與檔案大小。連續三次失敗才通知。手動停止預覽或文件站時，
+監控會清除該項失敗計數，systemd 執行失敗仍會通知。
+
 ## 部署活動與容器重啟
 
 部署包裝工具自動記錄 Compose 專案、部署開始／結束、前後容器 ID、啟動時間及健康狀態。

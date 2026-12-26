@@ -411,6 +411,36 @@ class MonitoringRegressionTests(unittest.TestCase):
         migrate = {**web, "service": "migrate", "state": "exited", "health": "none"}
         self.assertEqual(track_deploy.deployment_failures(before, {**before, "m": migrate}, {"web"}, {"migrate"}), [])
 
+    def test_video_probes_check_active_services_and_detect_missing_media(self):
+        baserow = "tzuchi-video-catalog-baserow-1"
+        containers = {baserow: {"state": "running"}}
+        with patch.object(collect_host, "video_endpoint", side_effect=["ok", "ok", "/episode.mp4 HTTP 404", "ok", "ok"]) as probe:
+            checks = collect_host.video_probes(containers, ["user:tzuchi-preview.service", "user:video-mkdocs.service"])
+            self.assertEqual(checks[baserow], "ok")
+            self.assertEqual(checks["tzuchi-preview.service"], "/episode.mp4 HTTP 404")
+            self.assertEqual(checks["video-mkdocs.service"], "ok")
+            probe.assert_any_call(8092, "/search/search_index.json", "application/json")
+        with patch.object(collect_host, "video_endpoint") as probe:
+            self.assertEqual(collect_host.video_probes({}, []), {baserow: "未運行"})
+            probe.assert_not_called()
+
+    def test_video_manual_stop_clears_failures_but_systemd_failure_alerts(self):
+        name = "video-mkdocs.service"
+        base = {"ports": [], "services": ["user:" + name], "failed": [], "containers": {}, "hashes": {}}
+        stopped = {**base, "services": []}
+        self.assertEqual(reporter.check_inventory(stopped, base), [])
+        self.assertTrue(reporter.check_inventory({**stopped, "failed": ["user:" + name]}, base))
+        state = {}
+        for now in (1, 2):
+            self.assertFalse(reporter.service_alerts({"time": now, "probes": {name: "HTTP 404"}}, state))
+        reporter.service_alerts({"time": 3, "probes": {}}, state)
+        self.assertEqual(state["probe_failures"], {})
+        for now in (4, 5, 6, 7):
+            alerts = reporter.service_alerts({"time": now, "probes": {name: "HTTP 404"}}, state)
+            self.assertEqual(len(alerts), int(now == 6))
+            if alerts:
+                self.assertIn("影片文件站", reporter.alert_brief(alerts, {"probes": {name: "HTTP 404"}}, reporter.dt.datetime.now()))
+
     def test_probe_deduplication_maintenance_and_backup_freshness(self):
         state = {}
         now = 2_000_000_000
