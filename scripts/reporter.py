@@ -213,7 +213,7 @@ def inventory():
 def routine_services():
     return {name.strip() for name in os.getenv(
         "ROUTINE_SYSTEMD_SERVICES",
-        "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service,user:evshary-services-backup.service",
+        "user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service,NetworkManager-dispatcher.service,user:evshary-services-backup.service",
     ).split(",") if name.strip()}
 
 
@@ -806,7 +806,7 @@ def ssh_failures(state):
 
 def routine_failures(state):
     alerts = []
-    pattern = r"(packagekit|evshary-news-summarize|evshary-news-refresh|evshary-services-backup|evshary-study-dictionary)\.service: Failed with result"
+    pattern = r"(packagekit|NetworkManager-dispatcher|evshary-news-summarize|evshary-news-refresh|evshary-services-backup|evshary-study-dictionary)\.service: Failed with result"
     routine_failures = new_log_events(state, "routine_worker_failure", JOURNAL, pattern)
     for timestamp, line in routine_failures:
         match = re.search(pattern, line)
@@ -909,7 +909,26 @@ def oom_alerts(state):
     return []
 
 
+def wifi_alerts(state):
+    selector = '{source="journal",service="wpa_supplicant.service"}'
+    events = new_log_events(state, "wifi", selector, r"CTRL-EVENT-(DISCONNECTED|CONNECTED)\b")
+    alerts = []
+    for timestamp, line in events:
+        if "CTRL-EVENT-DISCONNECTED" in line:
+            state.setdefault("wifi_disconnected", timestamp)
+        elif (start := state.get("wifi_disconnected")) and timestamp >= start:
+            state.pop("wifi_disconnected")
+            duration = (timestamp - start) / 1e9
+            when = dt.datetime.fromtimestamp(start / 1e9, TZ).strftime("%H:%M:%S")
+            alerts.append(f"Wi-Fi 於 {when} 斷線，{duration:.1f} 秒後已重新連線")
+    if "wifi_disconnected" in state and not state.get("wifi_notified"):
+        alerts.append("Wi-Fi 已斷線，尚未收到重新連線紀錄")
+    state["wifi_notified"] = "wifi_disconnected" in state
+    return alerts
+
+
 def log_checks():
+    yield "Wi-Fi 連線", wifi_alerts
     yield "SSH 登入", ssh_logins
     yield "SSH 登入失敗", ssh_failures
     yield "排程服務", routine_failures

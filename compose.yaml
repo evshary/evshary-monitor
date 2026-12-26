@@ -153,7 +153,7 @@ services:
       TELEGRAM_ALERTS_ENABLED: "${TELEGRAM_ALERTS_ENABLED:-true}"
       TRUSTED_SSH_IPS: "${TRUSTED_SSH_IPS:-}"
       TRUSTED_SSH_USERS: "${TRUSTED_SSH_USERS:-}"
-      ROUTINE_SYSTEMD_SERVICES: "${ROUTINE_SYSTEMD_SERVICES-user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service,user:evshary-services-backup.service}"
+      ROUTINE_SYSTEMD_SERVICES: "${ROUTINE_SYSTEMD_SERVICES-user:snap.firmware-updater.firmware-notifier.service,anacron.service,systemd-hostnamed.service,packagekit.service,NetworkManager-dispatcher.service,user:evshary-services-backup.service}"
       AI_TOKEN_SPIKE_RATIO: "${AI_TOKEN_SPIKE_RATIO:-3}"
       AI_TOKEN_SPIKE_MIN: "${AI_TOKEN_SPIKE_MIN:-100000}"
       POWER_ALERT_WATTS: "${POWER_ALERT_WATTS:-}"

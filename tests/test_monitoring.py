@@ -57,6 +57,23 @@ class MonitoringRegressionTests(unittest.TestCase):
             self.assertEqual(reporter.check_inventory({**base, "services": [unit]}, base), [])
             self.assertTrue(reporter.check_inventory({**base, "failed": [unit]}, base))
 
+    def test_dispatcher_lifecycle_and_wifi_disconnect_are_distinct(self):
+        base = {"ports": [], "services": [], "failed": [], "containers": {}, "hashes": {}}
+        name = "NetworkManager-dispatcher.service"
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(reporter.check_inventory({**base, "services": [name]}, base), [])
+            self.assertTrue(reporter.check_inventory({**base, "failed": [name]}, base))
+        state = {}
+        start = 2_000_000_000 * 10**9
+        disconnect = (start, "CTRL-EVENT-DISCONNECTED")
+        reconnect = (start + 10**9, "CTRL-EVENT-CONNECTED")
+        with patch.object(reporter, "new_log_events", side_effect=[[reconnect], [disconnect], [], [reconnect], [disconnect, reconnect]]):
+            self.assertEqual(reporter.wifi_alerts(state), [])
+            self.assertIn("尚未", reporter.wifi_alerts(state)[0])
+            self.assertEqual(reporter.wifi_alerts(state), [])
+            self.assertIn("1.0 秒後已重新連線", reporter.wifi_alerts(state)[0])
+            self.assertEqual(len(reporter.wifi_alerts(state)), 1)
+
     def test_deployment_exit_requires_exact_old_id_and_healthy_replacement(self):
         name = "evshary-services-study-1"
         row = {"name": name, "service": "study", "state": "running", "health": "healthy"}
