@@ -57,6 +57,25 @@ class MonitoringRegressionTests(unittest.TestCase):
             self.assertEqual(reporter.check_inventory({**base, "services": [unit]}, base), [])
             self.assertTrue(reporter.check_inventory({**base, "failed": [unit]}, base))
 
+    def test_deployment_exit_requires_exact_old_id_and_healthy_replacement(self):
+        name = "evshary-services-study-1"
+        row = {"name": name, "service": "study", "state": "running", "health": "healthy"}
+        event = {"key": "a", "id": "old", "name": name, "time": 102 * 10**9, "action": "die", "exit_code": "137"}
+        run = {"id": "deploy", "project": "evshary-services", "start": 100, "end": 105, "status": "success",
+               "before": {"old": row}, "after": {"new": row}}
+        base = {"ports": [], "services": [], "failed": [], "containers": {}, "hashes": {}, "time": 99}
+        current = {**base, "time": 106, "deployment_runs": [run], "container_fault_events": [event]}
+        self.assertEqual(reporter.check_inventory(current, base), [])
+        for change in ({"id": "other"}, {"time": 106 * 10**9}, {"exit_code": "1"}, {"action": "oom"}):
+            self.assertTrue(reporter.check_inventory({**current, "container_fault_events": [{**event, **change}]}, base))
+        for change in ({"status": "failed"}, {"after": {}}, {"after": {"new": {**row, "health": "unhealthy"}}}):
+            self.assertTrue(reporter.check_inventory({**current, "deployment_runs": [{**run, **change}]}, base))
+        active = {**current, "time": 103, "deployment_runs": [{**run, "status": "running"}]}
+        self.assertEqual(reporter.check_inventory(active, base), [])
+        self.assertEqual(reporter.check_inventory(current, active), [])
+        failed = {**current, "deployment_runs": [{**run, "status": "failed"}]}
+        self.assertTrue(any("異常退出" in a for a in reporter.check_inventory(failed, active)))
+
     def test_news_worker_normal_lifecycle_and_failure(self):
         base = {"ports": [], "services": [], "failed": [], "containers": {}, "hashes": {}, "news_events": []}
         name = "evshary-news-fetch-" + "a" * 32

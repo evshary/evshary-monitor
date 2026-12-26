@@ -448,6 +448,36 @@ def deployment_alerts(current, previous):
     return alerts
 
 
+def deployment_exit(event, inventory):
+    """A forced stop is expected only for an old container replaced by a healthy one."""
+    if event["action"] != "die" or str(event.get("exit_code")) != "137" or not event.get("id"):
+        return False
+    if any(row["action"] == "oom" and row.get("id") == event["id"]
+           for row in inventory.get("container_fault_events", [])):
+        return False
+    timestamp = event["time"] / 1e9
+    for run in inventory.get("deployment_runs", []):
+        start = run["start"]
+        end = run.get("end", inventory.get("time", time.time()))
+        if not start <= timestamp <= end <= start + DEPLOYMENT_MAX_SECONDS:
+            continue
+        old = run["before"].get(event["id"])
+        if not old or old["name"] != event["name"] or old["state"] != "running":
+            continue
+        if run.get("services") and old["service"] not in run["services"]:
+            continue
+        if run["status"] == "running":
+            return True
+        if run["status"] != "success" or event["id"] in run["after"]:
+            continue
+        if any(row["name"] == old["name"] and row["service"] == old["service"]
+               and row["state"] == "running" and row["health"] in {"healthy", "none"}
+               and not row.get("oom") and row.get("exit_code", 0) == 0
+               for row in run["after"].values()):
+            return True
+    return False
+
+
 def repeated_restart_alerts(state, alerts, now):
     history = {name: [stamp for stamp in stamps if now - stamp < 600]
                for name, stamps in state.get("restart_history", {}).items()}
@@ -480,12 +510,17 @@ def check_inventory(current, previous):
             alerts.append("啟動 systemd 服務：" + ", ".join(sorted(added)))
         if removed := set(previous["services"]) - set(current["services"]) - routine_services():
             alerts.append("停止 systemd 服務：" + ", ".join(sorted(removed)))
+        planned_exits = {event["key"]: event["id"] for event in current.get("container_fault_events", [])
+                         if deployment_exit(event, current)}
         for name, container in current["containers"].items():
             old = previous["containers"].get(name)
             routine = routine_transient_container(container)
             routine_transition = old is not None and routine_transient_container(old) and routine
             backup = backup_transition(name, old, container, current)
             deployment = deployment_transition(old, container, current, previous)
+            if (container.get("id") in planned_exits.values() and container["state"] == "exited"
+                    and container.get("exit_code") == 137 and not container.get("oom")):
+                continue
             if old is None and not routine and not deployment:
                 alerts.append(Alert(f"新增容器 {name} ({container['state']})", "created", name))
             elif old and not routine_transition and not backup and not deployment and (old["state"] != container["state"] or old["ports"] != container["ports"]):
@@ -519,9 +554,11 @@ def check_inventory(current, previous):
             if event["key"] not in seen and (event["action"] in {"oom", "restart"}
                     or event["action"] == "die" and event["exit_code"] != "0"):
                 alerts.append(f"新聞下載容器異常 {event['name']} ({event['action']}, exit={event['exit_code']})")
-        seen_faults = {event["key"] for event in previous.get("container_fault_events", [])}
+        # Re-evaluate deferred exits when the deployment finishes or times out.
+        seen_faults = {event["key"] for event in previous.get("container_fault_events", [])
+                       if not deployment_exit(event, previous)}
         for event in current.get("container_fault_events", []):
-            if event["key"] not in seen_faults:
+            if event["key"] not in seen_faults and event["key"] not in planned_exits:
                 if event["action"] == "oom":
                     alerts.append(Alert(f"容器 OOM {event['name']}", "container_oom", event['name'], analyze=True))
                 elif event["action"] == "die":
