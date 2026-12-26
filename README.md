@@ -127,7 +127,8 @@ Reporter 持久保存 Linux Boot ID，並以開機 uptime 辨識前五分鐘的�
 
 獨立 Watchdog 也使用同一個五分鐘寬限期。若 Baserow 於開機時因
 `100.101.102.2:8090` 尚未可用而啟動失敗，Watchdog 在 Tailscale IP 就緒後
-使用原 Compose 專案及既有 volume 重建該容器。其他啟動失敗維持告警。
+使用 `../evshary-video/catalog/compose.yml` 與既有資料卷重建該容器。舊版專案路徑
+`../video/catalog` 仍可使用。其他啟動失敗維持告警。
 
 ## 部署活動與容器重啟
 

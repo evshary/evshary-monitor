@@ -642,12 +642,15 @@ class MonitoringRegressionTests(unittest.TestCase):
     def test_baserow_boot_retry_only_exact_bind_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); monitor_root = root / 'monitor'; monitor_root.mkdir()
-            compose = root / 'video/catalog/compose.yml'; compose.parent.mkdir(parents=True); compose.write_text('synthetic')
+            compose = root / 'evshary-video/catalog/compose.yml'; compose.parent.mkdir(parents=True); compose.write_text('synthetic')
+            legacy = root / 'video/catalog/compose.yml'; legacy.parent.mkdir(parents=True); legacy.write_text('synthetic')
             failed = subprocess.CompletedProcess([], 0, stdout='exited|unless-stopped|failed to bind host port 100.101.102.2:8090/tcp: cannot assign requested address')
             success = subprocess.CompletedProcess([], 0)
             with patch.object(watchdog, 'ROOT', monitor_root), patch.object(watchdog.subprocess, 'run', side_effect=[failed, success]) as run, patch.object(watchdog.subprocess, 'check_output', return_value='[{"addr_info":[{"local":"100.101.102.2"}]}]'), patch('builtins.print'):
                 watchdog.recover_boot_baserow()
                 cmd = run.call_args_list[1].args[0]
+                self.assertEqual(cmd[cmd.index('-f') + 1], str(compose))
+                self.assertEqual(run.call_args_list[1].kwargs['cwd'], compose.parent)
                 self.assertIn('--force-recreate', cmd); self.assertIn('--no-deps', cmd); self.assertEqual(cmd[-1], 'baserow')
             with patch.object(watchdog, 'ROOT', monitor_root), patch.object(watchdog.subprocess, 'run', return_value=subprocess.CompletedProcess([],0,stdout='exited|unless-stopped|')) as run:
                 watchdog.recover_boot_baserow(); self.assertEqual(run.call_count,1)

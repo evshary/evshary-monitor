@@ -74,7 +74,9 @@ def send(cfg, message):
 def recover_boot_baserow():
     """Retry the specific Tailscale bind failure Docker cannot recover itself."""
     container = "tzuchi-video-catalog-baserow-1"
-    project = ROOT.parent / "video/catalog"
+    project = ROOT.parent / "evshary-video/catalog"
+    if not (project / "compose.yml").is_file():
+        project = ROOT.parent / "video/catalog"
     compose = project / "compose.yml"
     if not compose.is_file():
         return
