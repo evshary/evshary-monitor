@@ -1107,6 +1107,7 @@ def display_name(name):
         "tutoring-development-gateway-1": "課輔開發站入口", "tutoring-development-web-1": "課輔開發站",
         "tutoring-fixed-tunnel": "課輔 Tunnel", "evshary-services-cloudflared-1": "services Tunnel",
         "evshary-services-gateway-1": "services 登入入口", "evshary-services-news-1": "新聞",
+        "knowledge-entry": "知識工作室登入入口", "evshary-services-knowledge-1": "知識工作室",
         "evshary-services-study-1": "學習服務", "evshary-services-auth-1": "services 登入驗證",
         "evshary-services-timer-1": "計時器", "evshary-services-portal-1": "services 首頁",
         **VIDEO_SERVICES,

@@ -114,8 +114,9 @@ PROBES = {
 }
 
 
-def probe(name, address):
+def probe(name, address, route=None):
     host, path, port = PROBES[name]
+    path = route or path
     connection = http.client.HTTPConnection(address, port, timeout=2)
     try:
         headers = {"Host": host, "X-Forwarded-Proto": "https"} if host else {}
@@ -177,6 +178,8 @@ def video_probes(containers, services):
 
 def service_probes(containers, services):
     results = {}
+    gateway = "evshary-services-gateway-1"
+    gateway_address = None
     for name in PROBES:
         row = containers.get(name)
         if not row or row["state"] != "running":
@@ -189,9 +192,13 @@ def service_probes(containers, services):
                 addresses = run("docker", "inspect", "-f",
                                 "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}", row["id"])
                 address = str(ipaddress.IPv4Address(addresses.split()[0]))
+            if name == gateway:
+                gateway_address = address
             results[name] = probe(name, address)
         except (IndexError, KeyError, ValueError, OSError, subprocess.SubprocessError):
             results[name] = "無法取得容器位址"
+    results["knowledge-entry"] = (probe(gateway, gateway_address, "/knowledge")
+                                  if gateway_address else results[gateway])
     results.update(video_probes(containers, services))
     return results
 

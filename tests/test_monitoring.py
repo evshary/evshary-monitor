@@ -411,6 +411,16 @@ class MonitoringRegressionTests(unittest.TestCase):
         migrate = {**web, "service": "migrate", "state": "exited", "health": "none"}
         self.assertEqual(track_deploy.deployment_failures(before, {**before, "m": migrate}, {"web"}, {"migrate"}), [])
 
+    def test_knowledge_probe_checks_login_redirect_separately_from_homepage(self):
+        gateway = "evshary-services-gateway-1"
+        containers = {gateway: {"state": "running", "id": "gateway"}}
+        with patch.object(collect_host, "run", return_value="192.0.2.1"), \
+                patch.object(collect_host, "probe", side_effect=["ok", "HTTP 404"]) as probe:
+            checks = collect_host.service_probes(containers, [])
+            self.assertEqual(checks[gateway], "ok")
+            self.assertEqual(checks["knowledge-entry"], "HTTP 404")
+            probe.assert_called_with(gateway, "192.0.2.1", "/knowledge")
+
     def test_video_probes_check_active_services_and_detect_missing_media(self):
         baserow = "tzuchi-video-catalog-baserow-1"
         containers = {baserow: {"state": "running"}}
