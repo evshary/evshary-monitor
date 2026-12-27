@@ -421,6 +421,39 @@ class MonitoringRegressionTests(unittest.TestCase):
             self.assertEqual(checks["knowledge-entry"], "HTTP 404")
             probe.assert_called_with(gateway, "192.0.2.1", "/knowledge")
 
+    def test_mywiki_sync_reports_errors_but_allows_short_transfers(self):
+        state = {}
+        def sample(now, status):
+            return reporter.service_alerts({"time": now, "mywiki_sync": {"Ideas": status}}, state)
+        self.assertFalse(sample(10, "paused"))
+        self.assertFalse(sample(20, "paused"))
+        self.assertIn("已暫停", sample(30, "paused")[0])
+        self.assertFalse(sample(40, "paused"))
+        self.assertFalse(sample(50, "ok"))
+        self.assertFalse(sample(60, "pending"))
+        self.assertFalse(sample(959, "syncing"))
+        self.assertIn("15 分鐘", sample(960, "syncing")[0])
+        self.assertFalse(sample(970, "syncing"))
+        self.assertFalse(sample(980, "ok"))
+        self.assertFalse(sample(990, "unavailable"))
+        self.assertFalse(sample(1000, "unavailable"))
+        self.assertIn("無法連線", sample(1010, "unavailable")[0])
+
+    def test_mega_socket_status_is_bounded_and_read_only(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(collect_host.Path, "home", return_value=Path(directory)), \
+                patch.object(collect_host.socket, "socket") as socket:
+            root = Path(directory) / "MEGA/MyWiki"
+            for name in ("Ideas", "Works", ".trash", "Clippings", "raw", "wiki"):
+                (root / name).mkdir(parents=True)
+            client = socket.return_value.__enter__.return_value
+            stream = client.makefile.return_value.__enter__.return_value
+            stream.readline.side_effect = [b"0\n", b"1\n", b"2\n", b"3\n", b"4\n", b"9\n", b"10\n"]
+            self.assertEqual(list(collect_host.mywiki_sync().values()),
+                             ["ok", "pending", "syncing", "ignored", "paused", "untracked", "error"])
+            client.sendall.assert_any_call(b"P:" + bytes(root) + b"\x1c1")
+            client.connect.side_effect = ConnectionRefusedError()
+            self.assertEqual(collect_host.mywiki_sync(), {"MyWiki": "unavailable"})
+
     def test_video_probes_check_active_services_and_detect_missing_media(self):
         baserow = "tzuchi-video-catalog-baserow-1"
         containers = {baserow: {"state": "running"}}

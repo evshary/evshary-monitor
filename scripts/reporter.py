@@ -343,6 +343,36 @@ def backup_alerts(current, previous):
 DEPLOYMENT_MAX_SECONDS = 1800
 
 
+SYNC_STATUS = {
+    "pending": "等待中", "syncing": "同步中", "paused": "已暫停", "error": "同步錯誤",
+    "ignored": "已排除", "untracked": "未納入同步", "missing": "目錄不存在",
+    "unavailable": "無法連線至 MEGA", "unknown": "狀態未知",
+}
+
+
+def mywiki_alerts(folders, state, now):
+    sync = state.setdefault("mywiki_monitor", {})
+    problems = [f"{name} {SYNC_STATUS.get(status, '狀態未知')}" for name, status in folders.items()
+                if status not in {"ok", "pending", "syncing"}]
+    if problems:
+        sync["failures"] = sync.get("failures", 0) + 1
+    else:
+        sync.pop("failures", None)
+    if any(status in {"pending", "syncing"} for status in folders.values()):
+        sync.setdefault("busy_since", now)
+    else:
+        sync.pop("busy_since", None)
+    alerts = []
+    if sync.get("failures") == 3:
+        alerts.append(Alert("MyWiki 同步異常｜" + " · ".join(problems), "mywiki_sync"))
+    if now - sync.get("busy_since", now) >= 900 and not sync.get("busy_notified"):
+        alerts.append(Alert("MyWiki 已連續 15 分鐘等待或進行同步，請確認 MEGA 狀態", "mywiki_sync"))
+        sync["busy_notified"] = True
+    if "busy_since" not in sync:
+        sync.pop("busy_notified", None)
+    return alerts
+
+
 def service_alerts(current, state):
     now = current["time"]
     if state.get("probe_sample") == now:
@@ -363,6 +393,8 @@ def service_alerts(current, state):
         if failures[name] == 3:
             alerts.append(Alert(f"服務探測連續 3 次失敗 {name}（{result}）", "probe", name, analyze=not name.endswith(".service"),
                                 boot_group="監控與服務初始化"))
+    if "mywiki_sync" in current:
+        alerts.extend(mywiki_alerts(current["mywiki_sync"], state, now))
     overdue = {}
     for service, last in current.get("backup_successes", {}).items():
         if last is None:
@@ -1736,6 +1768,11 @@ def daily_brief(draft, current):
         issues.append("入口探測資料缺失")
     elif any(result != "ok" for result in checks.values()):
         issues.extend(f"{display_name(name)}探測未通過" for name, result in checks.items() if result != "ok")
+    sync = current.get("mywiki_sync", {})
+    sync_issues = [f"{name} {SYNC_STATUS.get(status, '狀態未知')}" for name, status in sync.items()
+                   if status not in {"ok", "pending", "syncing"}]
+    if sync_issues:
+        issues.append("MyWiki｜" + " · ".join(sync_issues))
     if facts["systemd_failed"]:
         issues.append(f"{facts['systemd_failed']} 個系統服務失敗")
     if facts["containers_unhealthy"]:
@@ -1761,6 +1798,10 @@ def daily_brief(draft, current):
         video = [label for name, label in VIDEO_SERVICES.items() if name in checks]
         if video:
             lines.append("影片服務｜" + " · ".join(video))
+    if "knowledge-entry" in checks:
+        entry = "正常" if checks["knowledge-entry"] == "ok" else "待確認"
+        status = "待確認" if sync_issues or not sync else "已同步" if all(s == "ok" for s in sync.values()) else "同步中"
+        lines.append(f"知識工作室｜登入入口{entry} · MyWiki {status}")
     backups = []
     for service, stamp in current.get("backup_successes", {}).items():
         value = dt.datetime.fromtimestamp(stamp, TZ).strftime("%m/%d %H:%M") if stamp else "待確認"

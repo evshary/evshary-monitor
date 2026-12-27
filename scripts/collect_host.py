@@ -7,6 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
+import socket
 import subprocess
 import time
 from urllib.parse import urlsplit
@@ -203,6 +204,30 @@ def service_probes(containers, services):
     return results
 
 
+def mywiki_sync():
+    """Read only MEGA Desktop's Nautilus path status, without opening any notes."""
+    root = Path.home() / "MEGA/MyWiki"
+    endpoint = Path.home() / ".local/share/data/Mega Limited/MEGAsync/mega.socket"
+    states = {b"0": "ok", b"1": "pending", b"2": "syncing", b"3": "ignored",
+              b"4": "paused", b"9": "untracked", b"10": "error"}
+    folders = {}
+    for path in (root, *(root / name for name in ("Ideas", "Works", ".trash", "Clippings", "raw", "wiki"))):
+        if not path.is_dir():
+            folders[path.name] = "missing"
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1)
+                client.connect(str(endpoint))
+                client.sendall(b"P:" + os.fsencode(path) + b"\x1c1")
+                with client.makefile("rb") as stream:
+                    code = stream.readline(16).strip()
+            folders[path.name] = states.get(code, "unknown")
+        except OSError:
+            return {"MyWiki": "unavailable"}
+    return folders
+
+
 def dictionary_queue():
     # Read only aggregate counts. The worker expires running jobs after six minutes.
     query = """const {DatabaseSync} = require('node:sqlite');
@@ -381,7 +406,7 @@ def collect():
     runs = backup_runs()
     result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": runs, "deployment_runs": deployment_runs(),
-              "probes": probes, "backup_successes": backup_successes(runs), "dictionary_queue": dictionary_queue(),
+              "probes": probes, "mywiki_sync": mywiki_sync(), "backup_successes": backup_successes(runs), "dictionary_queue": dictionary_queue(),
               "container_sampled_at": container_sampled_at, "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:
