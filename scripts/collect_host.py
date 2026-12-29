@@ -317,6 +317,15 @@ def news_events():
     return sorted(events.values(), key=lambda event: event["time"])
 
 
+def wifi_status():
+    sampled = time.time_ns()
+    try:
+        rows = run("nmcli", "-t", "-f", "TYPE,STATE", "device", "status").splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {"sampled": sampled, "connected": "wifi:connected" in rows}
+
+
 def collect():
     ports = sorted({line.split()[3] for line in run("ss", "-H", "-lnt").splitlines()})
     services = sorted(line.split()[0] for line in run(
@@ -407,6 +416,7 @@ def collect():
     result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": runs, "deployment_runs": deployment_runs(),
               "probes": probes, "mywiki_sync": mywiki_sync(), "backup_successes": backup_successes(runs), "dictionary_queue": dictionary_queue(),
+              "wifi": wifi_status(),
               "container_sampled_at": container_sampled_at, "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:

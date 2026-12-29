@@ -90,8 +90,10 @@ Dashboard 與每日報告；每日摘要以 `daily-summary` 記錄。
 
 定期 systemd 服務的正常啟停會彙整至每日報告，可透過
 `ROUTINE_SYSTEMD_SERVICES` 設定完整 unit 名稱（使用者服務加上 `user:`），
-預設包含 PackageKit 與 NetworkManager dispatcher。Wi-Fi 斷線會單獨通知，
-同一輪內已重連時會合併成一則訊息，附上斷線時間與持續秒數。
+預設包含 PackageKit 與 NetworkManager dispatcher。Wi-Fi 斷線後會等待重連，
+超過兩分鐘仍未恢復時先通知一次。重連後合併這段期間的 Tunnel 錯誤，
+列出中斷時間及最新探測結果。重播的舊斷線事件會依最後重連時間略過，
+漏收重連事件時用 NetworkManager 的最新狀態校正。
 新聞下載的一次性 `news-fetch` 容器之正常建立與移除
 亦列入每日報告，非零退出、OOM、重啟及異常狀態維持即時告警。
 課輔網站備份以 `tutoring_website/.runtime/backup-monitor.json` 的實際維護時窗及

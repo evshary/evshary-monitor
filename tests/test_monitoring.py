@@ -67,12 +67,50 @@ class MonitoringRegressionTests(unittest.TestCase):
         start = 2_000_000_000 * 10**9
         disconnect = (start, "CTRL-EVENT-DISCONNECTED")
         reconnect = (start + 10**9, "CTRL-EVENT-CONNECTED")
-        with patch.object(reporter, "new_log_events", side_effect=[[reconnect], [disconnect], [], [reconnect], [disconnect, reconnect]]):
+        with patch.object(reporter, "new_log_events", side_effect=[
+                [(start - 1, "CTRL-EVENT-CONNECTED")], [disconnect], [], [reconnect], [disconnect, reconnect]]):
             self.assertEqual(reporter.wifi_alerts(state), [])
             self.assertIn("尚未", reporter.wifi_alerts(state)[0])
             self.assertEqual(reporter.wifi_alerts(state), [])
             self.assertIn("1.0 秒後已重新連線", reporter.wifi_alerts(state)[0])
-            self.assertEqual(len(reporter.wifi_alerts(state)), 1)
+            self.assertEqual(reporter.wifi_alerts(state), [])
+            self.assertNotIn("wifi_disconnected", state)
+
+    def test_wifi_recovery_reconciles_stale_state_without_new_notification(self):
+        state = {"wifi_disconnected": 100, "wifi_notified": True,
+                 "inventory": {"wifi": {"sampled": 200, "connected": True}}}
+        with patch.object(reporter, "new_log_events", side_effect=[[], [(100, "CTRL-EVENT-DISCONNECTED")]]):
+            self.assertEqual(reporter.run_check(state, [], "Wi-Fi", reporter.wifi_alerts), [])
+            self.assertEqual(reporter.run_check(state, [], "Wi-Fi", reporter.wifi_alerts), [])
+        self.assertNotIn("wifi_disconnected", state)
+        self.assertFalse(state["wifi_notified"])
+
+    def test_network_outage_groups_tunnel_errors_and_waits_for_fresh_probes(self):
+        start = 2_000_000_000
+        state = {"inventory": {"time": start - 1, "probes": dict.fromkeys(reporter.TUNNELS, "ok")}}
+        down = (start * 10**9, "CTRL-EVENT-DISCONNECTED")
+        up = ((start + 84) * 10**9, "CTRL-EVENT-CONNECTED")
+        bursts = [reporter.Alert("Docker 錯誤突增", "docker_errors", name, analyze=True) for name in reporter.TUNNELS]
+        with patch.object(reporter, "new_log_events", side_effect=[[down], [], [up], [down]]):
+            self.assertFalse(reporter.network_alerts(state, reporter.wifi_alerts(state), start + 12))
+            self.assertFalse(reporter.network_alerts(state, reporter.wifi_alerts(state) + bursts, start + 78))
+            self.assertFalse(reporter.network_alerts(state, reporter.wifi_alerts(state), start + 110))
+            state["inventory"]["time"] = start + 130
+            alerts = reporter.network_alerts(state, reporter.wifi_alerts(state), start + 140)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("84.0 秒", alerts[0])
+        self.assertIn("課輔 Tunnel｜正常", alerts[0])
+        self.assertIn("services Tunnel｜正常", alerts[0])
+        self.assertFalse(reporter.incident_triggers(alerts))
+        self.assertEqual(reporter.network_alerts(state, bursts, start + 200), bursts)
+
+    def test_persistent_network_outage_still_alerts_once(self):
+        state = {"wifi_disconnected": 100 * 10**9}
+        event = reporter.Alert("斷線", "wifi_down")
+        self.assertEqual(reporter.network_alerts(state, [event], 101), [])
+        self.assertIn("超過 2 分鐘", reporter.network_alerts(state, [], 220)[0])
+        self.assertFalse(reporter.network_alerts(state, [], 250))
+
 
     def test_deployment_exit_requires_exact_old_id_and_healthy_replacement(self):
         name = "evshary-services-study-1"

@@ -957,17 +957,81 @@ def wifi_alerts(state):
     events = new_log_events(state, "wifi", selector, r"CTRL-EVENT-(DISCONNECTED|CONNECTED)\b")
     alerts = []
     for timestamp, line in events:
+        if timestamp <= state.get("wifi_last_connected", 0):
+            continue
         if "CTRL-EVENT-DISCONNECTED" in line:
             state.setdefault("wifi_disconnected", timestamp)
-        elif (start := state.get("wifi_disconnected")) and timestamp >= start:
-            state.pop("wifi_disconnected")
-            duration = (timestamp - start) / 1e9
-            when = dt.datetime.fromtimestamp(start / 1e9, TZ).strftime("%H:%M:%S")
-            alerts.append(f"Wi-Fi 於 {when} 斷線，{duration:.1f} 秒後已重新連線")
+        else:
+            start = state.get("wifi_disconnected")
+            if start and timestamp < start:
+                continue
+            state["wifi_last_connected"] = timestamp
+            if start:
+                state.pop("wifi_disconnected")
+                duration = (timestamp - start) / 1e9
+                when = dt.datetime.fromtimestamp(start / 1e9, TZ).strftime("%H:%M:%S")
+                alerts.append(Alert(f"Wi-Fi 於 {when} 斷線，{duration:.1f} 秒後已重新連線", "wifi_recovered"))
+    # A fresh NetworkManager sample can repair a missed reconnect, including legacy state.
+    wifi = state.get("inventory", {}).get("wifi") or {}
+    start = state.get("wifi_disconnected")
+    if start and wifi.get("connected") and wifi["sampled"] > start:
+        state.pop("wifi_disconnected")
+        state["wifi_last_connected"] = max(wifi["sampled"], state.get("wifi_last_connected", 0))
+        if state.get("network_incident"):
+            alerts.append(Alert("NetworkManager 已確認 Wi-Fi 恢復，實際中斷時間待確認", "wifi_recovered"))
     if "wifi_disconnected" in state and not state.get("wifi_notified"):
-        alerts.append("Wi-Fi 已斷線，尚未收到重新連線紀錄")
+        alerts.append(Alert("Wi-Fi 已斷線，尚未收到重新連線紀錄", "wifi_down"))
     state["wifi_notified"] = "wifi_disconnected" in state
     return alerts
+
+
+TUNNELS = ("tutoring-fixed-tunnel", "evshary-services-cloudflared-1")
+
+
+def network_alerts(state, alerts, now):
+    """Keep an outage across reporter cycles and send its recovery as one notification."""
+    incident = state.get("network_incident")
+    wifi = [a for a in alerts if isinstance(a, Alert) and a.kind in {"wifi_down", "wifi_recovered"}]
+    if not incident and not wifi:
+        return alerts
+    if not incident:
+        incident = {"started": state.get("wifi_disconnected", int(now * 1e9)), "tunnels": []}
+        state["network_incident"] = incident
+    immediate = []
+    for alert in alerts:
+        if isinstance(alert, Alert) and alert.kind == "wifi_down":
+            incident["started"] = state["wifi_disconnected"]
+            continue
+        if isinstance(alert, Alert) and alert.kind == "wifi_recovered":
+            incident["recovery"] = str(alert)
+            incident["connected"] = state["wifi_last_connected"]
+            continue
+        if isinstance(alert, Alert) and alert.kind == "docker_errors" and alert.service in TUNNELS:
+            if alert.service not in incident["tunnels"]:
+                incident["tunnels"].append(alert.service)
+            continue
+        immediate.append(alert)
+    if state.get("wifi_disconnected"):
+        if now - incident["started"] / 1e9 >= 120 and not incident.get("notified"):
+            immediate.append(Alert("Wi-Fi 已斷線超過 2 分鐘，尚未恢復", "wifi_down"))
+            incident["notified"] = True
+        return immediate
+    inventory = state.get("inventory", {})
+    probes = inventory.get("probes", {})
+    connected = incident["connected"] / 1e9
+    fresh = inventory.get("time", 0) >= connected and now - inventory["time"] <= 180
+    if not fresh and now - connected < 120:
+        return immediate
+    lines = [incident["recovery"]]
+    if incident["tunnels"]:
+        lines.append("同時出現連線錯誤：" + "、".join(display_name(name) for name in incident["tunnels"]))
+    for name in TUNNELS:
+        result = probes.get(name) if fresh else None
+        status = "正常" if result == "ok" else "待確認" if result is None else "異常"
+        lines.append(f"{display_name(name)}｜{status}")
+    immediate.append(Alert("；".join(lines), "network_recovery"))
+    state.pop("network_incident")
+    return immediate
 
 
 def log_checks():
@@ -1153,6 +1217,9 @@ def alert_brief(alerts, current, now):
     probes = current.get("probes", {})
     messages = []
     for alert in alerts:
+        if isinstance(alert, Alert) and alert.kind == "network_recovery":
+            messages.extend(alert.split("；"))
+            continue
         if not isinstance(alert, Alert) or not alert.service:
             messages.append(str(alert))
             continue
@@ -1182,6 +1249,8 @@ def alert_brief(alerts, current, now):
                        and rows.get(a.service, {}).get("state") == "running"
                        and rows[a.service].get("health") in {None, "healthy", "none"} for a in alerts)
     title = "🟡 服務重啟" if only_restart else "⚠️ 需要確認"
+    if len(alerts) == 1 and isinstance(alerts[0], Alert) and alerts[0].kind == "network_recovery":
+        title = "🔄 Wi-Fi 已重連"
     lines = [f"{title}｜{now:%m/%d %H:%M}", *("• " + line for line in messages[:8])]
     if len(messages) > 8:
         lines.append(f"另有 {len(messages)-8} 項，詳見本機告警紀錄。")
@@ -1963,6 +2032,7 @@ def main():
             alerts = defer_boot_alerts(session, alerts)
         else:
             alerts.extend(repeated_restart_alerts(state, alerts, now.timestamp()))
+        alerts = network_alerts(state, alerts, now.timestamp())
         alerts, routine = separate_test_events(alerts)
         if routine:
             publish("activity", f"測試容器活動 {now:%Y-%m-%d %H:%M}", routine, state)
