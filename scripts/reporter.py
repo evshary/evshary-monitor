@@ -1888,6 +1888,8 @@ def run_check(state, alerts, name, operation):
         errors[name] = detail
         return None
     working["health_errors"] = errors
+    # A successful check may remove keys, e.g. a recovered Wi-Fi outage or a log page cursor.
+    state.clear()
     state.update(working)
     errors.pop(name, None)
     return result
