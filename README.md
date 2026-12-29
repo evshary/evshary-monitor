@@ -197,6 +197,9 @@ Grafana 的 [AI Token 用量](http://127.0.0.1:3010/d/evshary-ai-usage) Dashboar
 
 ## auditd
 
+當稽核事件能對應到 `/etc/sudoers` 的權限或擁有者變更，通知會列出實際操作。
+若時間也符合本機的 sudo 套件設定紀錄，會一併標示更新背景。
+
 主機稽核需要管理員權限，安裝後 Vector 會收集
 `/var/log/audit/audit.log`。
 

@@ -111,6 +111,20 @@ class MonitoringRegressionTests(unittest.TestCase):
         self.assertIn("超過 2 分鐘", reporter.network_alerts(state, [], 220)[0])
         self.assertFalse(reporter.network_alerts(state, [], 250))
 
+    def test_audit_sudoers_operations_require_matching_path_and_configuration_time(self):
+        stamp = 2_000_000_000
+        ids = [f"audit({stamp}.123:{i})" for i in (1, 2)]
+        records = [(stamp * 10**9, f'type=SYSCALL msg={event}: success=yes comm="{op}" key="evshary_privilege"')
+                   for event, op in zip(ids, ("chown", "chmod"))]
+        paths = [[str(stamp * 10**9), f'type=PATH msg={event}: name="/etc/sudoers"'] for event in ids]
+        state = {"inventory": {"sudo_configured_at": stamp}}
+        with patch.object(reporter, "new_log_events", return_value=records), \
+                patch.object(reporter, "request", return_value={"data": {"result": [{"values": paths}]}}):
+            self.assertEqual(reporter.audit_alerts(state), ["sudo 套件更新期間調整 /etc/sudoers 的擁有者與權限（2 筆）"])
+            state["inventory"]["sudo_configured_at"] = stamp - 60
+            self.assertNotIn("套件更新", reporter.audit_alerts(state)[0])
+            paths.pop()
+            self.assertIn("privilege 1 筆", reporter.audit_alerts(state)[-1])
 
     def test_deployment_exit_requires_exact_old_id_and_healthy_replacement(self):
         name = "evshary-services-study-1"

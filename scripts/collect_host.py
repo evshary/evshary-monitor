@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Collect host inventory using the unprivileged user's existing access."""
+from datetime import datetime
 import hashlib
 import http.client
 import ipaddress
@@ -326,6 +327,17 @@ def wifi_status():
     return {"sampled": sampled, "connected": "wifi:connected" in rows}
 
 
+def sudo_configured_at():
+    try:
+        lines = run("tail", "-n", "200", "/var/log/dpkg.log").splitlines()
+        for line in reversed(lines):
+            if re.match(r"^\S+ \S+ configure sudo(?::\S+)? ", line):
+                return datetime.fromisoformat(line[:19]).timestamp()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def collect():
     ports = sorted({line.split()[3] for line in run("ss", "-H", "-lnt").splitlines()})
     services = sorted(line.split()[0] for line in run(
@@ -416,7 +428,7 @@ def collect():
     result = {"inventory_schema": 2, "time": time.time(), "boot": read_boot(), "monitor_containers": monitor_containers, "pending_updates": pending_updates, "security_updates": security_updates, "ports": ports, "services": services,
               "failed": failed, "containers": containers, "hashes": hashes, "news_events": news_events(), "backup_runs": runs, "deployment_runs": deployment_runs(),
               "probes": probes, "mywiki_sync": mywiki_sync(), "backup_successes": backup_successes(runs), "dictionary_queue": dictionary_queue(),
-              "wifi": wifi_status(),
+              "wifi": wifi_status(), "sudo_configured_at": sudo_configured_at(),
               "container_sampled_at": container_sampled_at, "container_fault_events": container_fault_events(),
               "auditd": subprocess.run(["systemctl", "is-active", "--quiet", "auditd"]).returncode == 0}
     try:

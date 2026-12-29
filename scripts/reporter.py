@@ -875,16 +875,55 @@ def backup_failures(state):
     return alerts
 
 
+def sudoers_operations(events, configured_at):
+    """Correlate the audited syscall with its PATH record, without exposing command arguments."""
+    operations = {}
+    for timestamp, line in events:
+        message = str(log_message(line))
+        event = re.search(r'audit\(([0-9.]+):([0-9]+)\)', message)
+        operation = re.search(r'\bcomm="(chown|chmod)"', message)
+        if event and operation and 'key="evshary_privilege"' in message and "success=yes" in message:
+            operations[event[0]] = (timestamp, operation[1], float(event[1]))
+    if not operations:
+        return set(), []
+    times = [row[0] for row in operations.values()]
+    try:
+        rows = request("http://loki:3100/loki/api/v1/query_range", {
+            "query": '{source="audit"} |= "type=PATH" |= "/etc/sudoers"',
+            "start": min(times) - 10**10, "end": max(times) + 10**10, "limit": 200,
+        }, timeout=5)["data"]["result"]
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return set(), []
+    matched = set()
+    for row in rows:
+        for _, line in row["values"]:
+            message = str(log_message(line))
+            event = re.search(r'audit\([0-9.]+:[0-9]+\)', message)
+            if event and event[0] in operations and 'name="/etc/sudoers"' in message:
+                matched.add(event[0])
+    if not matched:
+        return set(), []
+    actions = {operations[key][1] for key in matched}
+    labels = [label for op, label in (("chown", "擁有者"), ("chmod", "權限")) if op in actions]
+    update = configured_at and all(abs(operations[key][2] - configured_at) <= 30 for key in matched)
+    context = "sudo 套件更新期間" if update else "系統稽核"
+    return matched, [f"{context}調整 /etc/sudoers 的{'與'.join(labels)}（{len(matched)} 筆）"]
+
+
 def audit_alerts(state):
     alerts = []
     audit_events = new_log_events(state, "audit_event", '{source="audit"}',
                                   r'evshary_(identity|ssh|privilege|persistence)')
     audit_keys = Counter()
     audit_ids = set()
+    explained, details = sudoers_operations(audit_events, state.get("inventory", {}).get("sudo_configured_at"))
+    alerts.extend(details)
     for timestamp, line in audit_events:
         match = re.search(r'evshary_(identity|ssh|privilege|persistence)', line)
         event = re.search(r'audit\([0-9.]+:[0-9]+\)', line)
         if match:
+            if event and event[0] in explained and match[1] == "privilege":
+                continue
             key = (event[0] if event else timestamp, match[1])
             if key not in audit_ids:
                 audit_ids.add(key)
